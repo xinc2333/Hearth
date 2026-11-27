@@ -10,9 +10,6 @@ import YAML from 'yaml';
 
 import type { Character, Chat, ChatMessage } from '../../core/types.ts';
 import { clamp, CORE_ATTRIBUTES, PROTAGONIST, SKILL_LEVELS } from './rules.ts';
-import type { WorldState } from './world/state.ts';
-import type { TurnAsk, TurnPlan } from './world/turn.ts';
-import type { Reaction } from './world/flow.ts';
 
 export const PLUGIN_ID = 'tabletop';
 
@@ -353,21 +350,6 @@ export function removeCharacter(sheet: Sheet, name: string): Sheet {
     return next;
 }
 
-/**
- * Someone known by a description (「穿风衣的女生」) gets a real name: their sheet entry, attitudes and
- * bonds move to it. Nothing moves when the name is already someone else's. Changes `sheet`.
- */
-export function renameCharacter(sheet: Sheet, from: string, to: string) {
-    if (!from || !to || from === to || !sheet.characters[from] || sheet.characters[to]) return;
-    sheet.characters[to] = sheet.characters[from];
-    delete sheet.characters[from];
-    for (const r of sheet.relations) {
-        if (r.from === from) r.from = to;
-        if (r.to === from) r.to = to;
-    }
-    for (const b of sheet.bonds) b.between = b.between.map(x => (x === from ? to : x)) as [string, string];
-}
-
 // ---------------------------------------------------------------------------------------------
 // Writing the YAML form
 // ---------------------------------------------------------------------------------------------
@@ -482,15 +464,13 @@ export interface SettleLine {
     ok: boolean;
     text: string;
     /** What changed, for the line under the reply. */
-    kind?: 'attitude' | 'familiarity' | 'bond' | 'status' | 'new' | 'growth' | 'world';
+    kind?: 'attitude' | 'familiarity' | 'bond' | 'status' | 'new' | 'growth';
     /** Whose it is (the character whose attitude, status or growth changed). */
     who?: string;
 }
 
 export interface SwipeData {
     state?: TabletopState;
-    /** A 世界 chat's world after this reply version (docs/world.md). */
-    world?: WorldState;
     /**
      * The settlement of this reply version: what the model reported (as it wrote it) and what came of
      * each item. `status` is pending while the settlement step runs, failed when it could not finish.
@@ -500,8 +480,6 @@ export interface SwipeData {
 
 export interface MessageData {
     ruling?: Ruling;
-    /** A 世界 chat: this turn's plan and the world after it, before the settlement (shared by every version). */
-    world?: { plan: TurnPlan; after: WorldState; reactions?: Reaction[] };
 }
 
 export interface CheckView {
@@ -535,8 +513,6 @@ export interface Ruling {
     rounds?: number;
     think?: string;
     error?: string;
-    /** A 世界 chat: how long the turn takes and where the protagonist goes. */
-    ask?: TurnAsk;
 }
 
 export function swipeData(message: ChatMessage | undefined): SwipeData | undefined {

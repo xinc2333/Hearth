@@ -302,6 +302,16 @@ test('跑团 entries are taken out of the ordinary prompt', () => {
     assert.equal(found['settle-lead'], '<think>记账了</think>');
     assert.equal(found.narrate, undefined);
     assert.ok(TABLETOP_ENTRIES.every(e => !/\p{Extended_Pictographic}/u.test(e.name + e.content)), 'no emoji');
+
+    // Entries for steps Hearth doesn't run (such as the removed 世界 entries) are not sent at all.
+    const old = takeEntries(`前文\n<<<|hearth|world-setup>>>\n开局说明\n${entry('ruling')}\n<<<|hearth|world-ruling-lead>>>\n<think>看看时间</think>\n<<<|hearth|world-scene>>>\n场景说明`);
+    assert.equal(old.rest, '前文');
+    assert.match(old.found.ruling!, /^【DM 裁定】/);
+    assert.doesNotMatch(old.found.ruling!, /看看时间|场景说明|world/);
+    assert.deepEqual(Object.keys(old.found), ['ruling']);
+    const only = takeEntries('<<<|hearth|world-day>>>\n每日推演');
+    assert.equal(only.rest, '');
+    assert.deepEqual(only.found, {});
 });
 
 /** A mock endpoint: 裁定 and 结算 answer through their tools, the reply streams as text. */
