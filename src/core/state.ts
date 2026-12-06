@@ -2,30 +2,55 @@
 
 import type { ChatMessage } from './types.ts';
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export function isUnsafeKey(key: string): boolean {
+    return UNSAFE_KEYS.has(key);
+}
+
 /** Splits "a.b[0].c" or "/a/b/0/c" into segments. */
 export function toPath(path: string | (string | number)[]): string[] {
     if (Array.isArray(path)) return path.map(String);
     const p = path.trim();
     if (p.startsWith('/')) {
-        return p.slice(1).split('/').map(s => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+        return p.slice(1).split('/').map(s => s.replace(/~1/g, '/').replace(/~0/g, '~')).filter(s => s !== '');
     }
     const out: string[] = [];
-    for (const part of p.split('.')) {
-        const m = part.match(/^([^[\]]*)((?:\[[^\]]*\])*)$/);
-        if (!m) {
-            out.push(part);
-            continue;
+    let i = 0;
+    while (i < p.length) {
+        if (p[i] === '.') { i++; continue; }
+        if (p[i] === '[') {
+            i++;
+            let seg = '';
+            if (p[i] === '"' || p[i] === "'") {
+                const quote = p[i++];
+                while (i < p.length && p[i] !== quote) {
+                    if (p[i] === '\\' && i + 1 < p.length) i++;
+                    seg += p[i++];
+                }
+                if (p[i] === quote) i++;
+                while (i < p.length && p[i] !== ']') i++;
+            } else {
+                const end = p.indexOf(']', i);
+                if (end < 0) { seg = p.slice(i); i = p.length; }
+                else { seg = p.slice(i, end); i = end; }
+            }
+            if (p[i] === ']') i++;
+            if (seg !== '') out.push(seg);
+        } else {
+            let end = i;
+            while (end < p.length && p[end] !== '.' && p[end] !== '[') end++;
+            const seg = p.slice(i, end);
+            if (seg !== '') out.push(seg);
+            i = end;
         }
-        if (m[1]) out.push(m[1]);
-        for (const idx of m[2].matchAll(/\[([^\]]*)\]/g)) out.push(idx[1].replace(/^["']|["']$/g, ''));
     }
-    return out.filter(s => s !== '');
+    return out;
 }
 
 export function getPath(obj: unknown, path: string | string[], fallback?: unknown): unknown {
     let cur = obj;
     for (const seg of toPath(path)) {
-        if (cur === null || typeof cur !== 'object') return fallback;
+        if (cur === null || typeof cur !== 'object' || isUnsafeKey(seg) || !Object.hasOwn(cur, seg)) return fallback;
         cur = (cur as Record<string, unknown>)[seg];
     }
     return cur === undefined ? fallback : cur;
@@ -33,19 +58,21 @@ export function getPath(obj: unknown, path: string | string[], fallback?: unknow
 
 export function setPath(obj: Record<string, unknown>, path: string | string[], value: unknown): void {
     const segs = toPath(path);
+    if (!segs.length || segs.some(isUnsafeKey)) return;
     let cur: Record<string, unknown> = obj;
     for (let i = 0; i < segs.length - 1; i++) {
-        const next = cur[segs[i]];
+        const next = Object.hasOwn(cur, segs[i]) ? cur[segs[i]] : undefined;
         if (next === null || typeof next !== 'object') {
             cur[segs[i]] = /^\d+$/.test(segs[i + 1]) ? [] : {};
         }
         cur = cur[segs[i]] as Record<string, unknown>;
     }
-    if (segs.length) cur[segs[segs.length - 1]] = value;
+    cur[segs[segs.length - 1]] = value;
 }
 
 export function unsetPath(obj: Record<string, unknown>, path: string | string[]): boolean {
     const segs = toPath(path);
+    if (!segs.length || segs.some(isUnsafeKey)) return false;
     const parent = getPath(obj, segs.slice(0, -1)) as Record<string, unknown> | unknown[] | undefined;
     const key = segs[segs.length - 1];
     if (Array.isArray(parent)) {
@@ -56,7 +83,7 @@ export function unsetPath(obj: Record<string, unknown>, path: string | string[])
         }
         return false;
     }
-    if (parent && typeof parent === 'object' && key in parent) {
+    if (parent && typeof parent === 'object' && Object.hasOwn(parent, key)) {
         delete (parent as Record<string, unknown>)[key];
         return true;
     }
@@ -65,7 +92,8 @@ export function unsetPath(obj: Record<string, unknown>, path: string | string[])
 
 export function deepMerge(target: Record<string, unknown>, source: Record<string, unknown>): Record<string, unknown> {
     for (const [k, v] of Object.entries(source)) {
-        const cur = target[k];
+        if (isUnsafeKey(k)) continue;
+        const cur = Object.hasOwn(target, k) ? target[k] : undefined;
         if (v && typeof v === 'object' && !Array.isArray(v) && cur && typeof cur === 'object' && !Array.isArray(cur)) {
             deepMerge(cur as Record<string, unknown>, v as Record<string, unknown>);
         } else {
@@ -75,10 +103,11 @@ export function deepMerge(target: Record<string, unknown>, source: Record<string
     return target;
 }
 
-/** State of the message at `index` (or the nearest earlier message that has one). */
+/** State of the message at `index` (or the nearest earlier non-hidden message that has one). */
 export function stateAt(messages: ChatMessage[], index = messages.length - 1): Record<string, unknown> | undefined {
     for (let i = Math.min(index, messages.length - 1); i >= 0; i--) {
         const m = messages[i];
+        if (m.hidden) continue;
         const state = m.swipes[m.activeSwipe]?.state;
         if (state) return state;
     }

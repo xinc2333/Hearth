@@ -58,13 +58,16 @@ export function runRegexScript(script: RegexScript, text: string, opts: RegexOpt
         return text;
     }
     return text.replace(regex, (...args: unknown[]) => {
+        const hasGroups = args.length >= 3 && args[args.length - 1] !== null && typeof args[args.length - 1] === 'object';
+        const capCount = args.length - (hasGroups ? 3 : 2);
         const replaceString = script.replace.replace(/{{match}}/gi, '$0');
         const withGroups = replaceString.replaceAll(/\$(\d+)|\$<([^>]+)>/g, (_m, num: string | undefined, groupName: string | undefined) => {
             let match: unknown;
             if (num) {
-                match = args[Number(num)];
+                const idx = Number(num);
+                match = idx >= 0 && idx < capCount ? args[idx] : undefined;
             } else if (groupName) {
-                const groups = args[args.length - 1];
+                const groups = hasGroups ? args[args.length - 1] : undefined;
                 match = groups && typeof groups === 'object' ? (groups as Record<string, unknown>)[groupName] : undefined;
             }
             if (!match || typeof match !== 'string') {

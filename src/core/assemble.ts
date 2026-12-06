@@ -286,13 +286,19 @@ export function assemble(input: AssembleInput): AssembleResult {
     // ST getCharacterCardFields()
     const f = character.fields;
     const persona = baseChatReplace(input.persona.description.trim());
-    const system = options.preferCharacterPrompt ? baseChatReplace(f.systemPrompt.trim()) : '';
-    const jailbreak = options.preferCharacterJailbreak ? baseChatReplace(f.postHistoryInstructions.trim()) : '';
+    ctx.persona = persona;
+    const systemRaw = options.preferCharacterPrompt ? f.systemPrompt.trim() : '';
+    const jailbreakRaw = options.preferCharacterJailbreak ? f.postHistoryInstructions.trim() : '';
+    const system = systemRaw ? baseChatReplace(systemRaw) : '';
+    const jailbreak = jailbreakRaw ? baseChatReplace(jailbreakRaw) : '';
     const charDepthPrompt = baseChatReplace(f.depthPrompt.text.trim());
     const creatorNotes = baseChatReplace(f.creatorNotes.trim());
     const description = baseChatReplace(f.description.trim());
+    ctx.description = description;
     const personality = baseChatReplace(f.personality.trim());
+    ctx.personality = personality;
     const scenario = baseChatReplace(f.scenario.trim());
+    ctx.scenario = scenario;
     const mesExamples = baseChatReplace(f.exampleDialogue.trim());
     Object.assign(ctx, {
         persona, description, personality, scenario, mesExamples, mesExamplesRaw: mesExamples,
@@ -530,15 +536,18 @@ export function assemble(input: AssembleInput): AssembleResult {
         else prompts.add(prepared);
     }
 
-    const overrides = (id: 'main' | 'jailbreak', override: string) => {
+    const overrides = (id: 'main' | 'jailbreak', overrideRaw: string) => {
         const cp = prompts.get(id);
-        if (override && cp && cp.forbid_overrides !== true && !isDisabled(id)) {
+        if (overrideRaw && cp && cp.forbid_overrides !== true && !isDisabled(id)) {
             const original = cp.content;
-            prompts.collection[prompts.index(id)] = preparePrompt({ ...cp, content: override }, original);
+            const prepared = preparePrompt({ ...cp, content: overrideRaw }, original);
+            if (options.collapseNewlines) prepared.content = collapseNewlines(prepared.content);
+            prepared.content = prepared.content.replace(/\r/g, '');
+            prompts.collection[prompts.index(id)] = prepared;
         }
     };
-    overrides('main', system);
-    overrides('jailbreak', jailbreak);
+    overrides('main', systemRaw);
+    overrides('jailbreak', jailbreakRaw);
 
     // ST populateChatCompletion()
     const mk = (p: CPrompt) => new Msg(p.role, p.content, p.identifier, count);
@@ -715,12 +724,26 @@ export function assemble(input: AssembleInput): AssembleResult {
         ...(m.messageId ? { messageId: m.messageId } : {}),
         tokens: m.tokens,
     }));
-    for (const text of parts.map(p => p.content)) {
-        const leftover = text.match(/<%[\s\S]*?%>|<<<\|[^>]*>>>/);
-        if (leftover) {
-            warnings.push(`提示词里有尚不支持的脚本语法：${leftover[0].slice(0, 40)}…（来自 EJS 或预设脚本）`);
-            break;
+    let warnedEjs = false;
+    let warnedDirective = false;
+    for (const part of parts) {
+        if (part.messageId) continue;
+        if (!warnedEjs) {
+            const m = part.content.match(/<%[\s\S]*?%>/);
+            if (m) {
+                warnings.push(`提示词里有尚不支持的脚本语法：${m[0].slice(0, 40)}…（来自 EJS 或预设脚本）`);
+                warnedEjs = true;
+            }
         }
+        if (!warnedDirective) {
+            for (const m of part.content.matchAll(/<<<\|[^>]*>>>/g)) {
+                if (/^<<<\|\s*hearth\s*\|/i.test(m[0])) continue;
+                warnings.push(`提示词里有尚不支持的脚本语法：${m[0].slice(0, 40)}…（来自 EJS 或预设脚本）`);
+                warnedDirective = true;
+                break;
+            }
+        }
+        if (warnedEjs && warnedDirective) break;
     }
 
     return {

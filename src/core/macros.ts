@@ -117,14 +117,16 @@ export function evaluateMacros(text: string, ctx: MacroContext, options: { trans
     if (!text || (!text.includes('{{') && !text.includes('<'))) {
         return text ?? '';
     }
+    const prevPick = pickCounter;
     pickCounter = 0;
+    try {
     let input = text
         .replace(/(?:\r?\n)*{{trim}}(?:\r?\n)*/gi, '')
-        .replace(/<USER>/gi, ctx.user)
-        .replace(/<BOT>/gi, ctx.char)
-        .replace(/<CHAR>/gi, ctx.char)
-        .replace(/<CHARIFNOTGROUP>/gi, ctx.char)
-        .replace(/<GROUP>/gi, ctx.char);
+        .replace(/<USER>/gi, () => ctx.user)
+        .replace(/<BOT>/gi, () => ctx.char)
+        .replace(/<CHAR>/gi, () => ctx.char)
+        .replace(/<CHARIFNOTGROUP>/gi, () => ctx.char)
+        .replace(/<GROUP>/gi, () => ctx.char);
     if (!input.includes('{{')) {
         return input;
     }
@@ -139,7 +141,8 @@ export function evaluateMacros(text: string, ctx: MacroContext, options: { trans
         if (input.startsWith('}}', i) && stack.length > 1) {
             const inner = stack.pop() as string;
             const result = runMacro(inner, ctx);
-            stack[stack.length - 1] += result === undefined ? `{{${inner}}}` : options.transform ? options.transform(result) : result;
+            const value = result === undefined ? `{{${inner}}}` : (options.transform && stack.length === 1) ? options.transform(result) : result;
+            stack[stack.length - 1] += value;
             i += 2;
             continue;
         }
@@ -152,6 +155,9 @@ export function evaluateMacros(text: string, ctx: MacroContext, options: { trans
     }
     input = stack[0];
     return input;
+    } finally {
+        pickCounter = prevPick;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -190,33 +196,54 @@ function addValue(current: unknown, add: string): unknown {
     return stringify(current) + add;
 }
 
+function safeVarKey(raw: string | undefined): string | null {
+    const key = raw?.trim() ?? '';
+    return key === '__proto__' || key === 'constructor' || key === 'prototype' ? null : key;
+}
+
 function variableMacros(prefix: '' | 'global', pick: (ctx: MacroContext) => Record<string, unknown>): void {
     const n = (s: string) => `${s.replace('var', `${prefix}var`)}`;
     registerMacro(n('setvar'), (args, ctx) => {
-        pick(ctx)[args[0]?.trim() ?? ''] = args.slice(1).join('::');
+        const key = safeVarKey(args[0]);
+        if (key !== null) pick(ctx)[key] = args.slice(1).join('::');
         return '';
     });
-    registerMacro(n('getvar'), (args, ctx) => stringify(pick(ctx)[args[0]?.trim() ?? '']));
+    registerMacro(n('getvar'), (args, ctx) => {
+        const key = safeVarKey(args[0]);
+        const bag = pick(ctx);
+        return key !== null && Object.hasOwn(bag, key) ? stringify(bag[key]) : '';
+    });
     registerMacro(n('addvar'), (args, ctx) => {
-        const key = args[0]?.trim() ?? '';
-        pick(ctx)[key] = addValue(pick(ctx)[key], args.slice(1).join('::'));
+        const key = safeVarKey(args[0]);
+        if (key !== null) {
+            const bag = pick(ctx);
+            bag[key] = addValue(Object.hasOwn(bag, key) ? bag[key] : undefined, args.slice(1).join('::'));
+        }
         return '';
     });
     registerMacro(n('incvar'), (args, ctx) => {
-        const key = args[0]?.trim() ?? '';
-        const next = (numeric(pick(ctx)[key]) ?? 0) + 1;
-        pick(ctx)[key] = next;
+        const key = safeVarKey(args[0]);
+        if (key === null) return '';
+        const bag = pick(ctx);
+        const next = (numeric(Object.hasOwn(bag, key) ? bag[key] : undefined) ?? 0) + 1;
+        bag[key] = next;
         return String(next);
     });
     registerMacro(n('decvar'), (args, ctx) => {
-        const key = args[0]?.trim() ?? '';
-        const next = (numeric(pick(ctx)[key]) ?? 0) - 1;
-        pick(ctx)[key] = next;
+        const key = safeVarKey(args[0]);
+        if (key === null) return '';
+        const bag = pick(ctx);
+        const next = (numeric(Object.hasOwn(bag, key) ? bag[key] : undefined) ?? 0) - 1;
+        bag[key] = next;
         return String(next);
     });
-    registerMacro(n('hasvar'), (args, ctx) => String(Object.hasOwn(pick(ctx), args[0]?.trim() ?? '')));
+    registerMacro(n('hasvar'), (args, ctx) => {
+        const key = safeVarKey(args[0]);
+        return String(key !== null && Object.hasOwn(pick(ctx), key));
+    });
     registerMacro(n('deletevar'), (args, ctx) => {
-        delete pick(ctx)[args[0]?.trim() ?? ''];
+        const key = safeVarKey(args[0]);
+        if (key !== null && Object.hasOwn(pick(ctx), key)) delete pick(ctx)[key];
         return '';
     });
 }

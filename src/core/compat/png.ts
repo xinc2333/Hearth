@@ -38,8 +38,9 @@ export function readChunks(bytes: Uint8Array): PngChunk[] {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const chunks: PngChunk[] = [];
     let offset = 8;
-    while (offset + 8 <= bytes.length) {
+    while (offset + 12 <= bytes.length) {
         const length = view.getUint32(offset);
+        if (offset + 12 + length > bytes.length) break;
         const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
         const data = bytes.subarray(offset + 8, offset + 8 + length);
         chunks.push({ type, data });
@@ -91,8 +92,11 @@ export function readTextChunks(bytes: Uint8Array): Map<string, string> {
             }
             const keyword = String.fromCharCode(...chunk.data.subarray(0, zero));
             let p = zero + 3;
-            p = chunk.data.indexOf(0, p) + 1;
-            p = chunk.data.indexOf(0, p) + 1;
+            const n1 = chunk.data.indexOf(0, p);
+            if (n1 < 0) continue;
+            const n2 = chunk.data.indexOf(0, n1 + 1);
+            if (n2 < 0) continue;
+            p = n2 + 1;
             result.set(keyword.toLowerCase(), new TextDecoder().decode(chunk.data.subarray(p)));
         }
     }
@@ -103,7 +107,7 @@ export function readTextChunks(bytes: Uint8Array): Map<string, string> {
 export function writeTextChunks(bytes: Uint8Array, texts: Record<string, string>): Uint8Array {
     const keys = Object.keys(texts).map(k => k.toLowerCase());
     const chunks = readChunks(bytes).filter(chunk => {
-        if (chunk.type !== 'tEXt') {
+        if (chunk.type !== 'tEXt' && chunk.type !== 'iTXt') {
             return true;
         }
         const zero = chunk.data.indexOf(0);

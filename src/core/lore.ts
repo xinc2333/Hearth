@@ -131,12 +131,13 @@ export function parseDecorators(content: string): [string[], string] {
     const decorators: string[] = [];
     let fallbacked = false;
     for (let i = 0; i < lines.length; i++) {
-        if (lines[i].startsWith('@@')) {
-            if (lines[i].startsWith('@@@') && !fallbacked) {
+        const line = lines[i].replace(/\r$/, '');
+        if (line.startsWith('@@')) {
+            if (line.startsWith('@@@') && !fallbacked) {
                 continue;
             }
-            if (isKnown(lines[i])) {
-                decorators.push(lines[i].startsWith('@@@') ? lines[i].substring(1) : lines[i]);
+            if (isKnown(line)) {
+                decorators.push(line.startsWith('@@@') ? line.substring(1) : line);
                 fallbacked = false;
             } else {
                 fallbacked = true;
@@ -168,7 +169,7 @@ function collectEntries(input: LoreScanInput): ScanEntry[] {
             const [decorators, content] = parseDecorators(entry.content || '');
             byScope[scope].push({
                 key: `${book.id}.${entry.id}`,
-                hash: String(hashString(JSON.stringify(entry))),
+                hash: String(hashString(`${book.id}:${JSON.stringify(entry)}`)),
                 bookId: book.id,
                 bookName: book.name,
                 entry,
@@ -254,8 +255,8 @@ class ScanBuffer {
 
     score(entry: LoreEntry, state: ScanState, macros: (s: string) => string): number {
         const text = this.get(entry, state);
-        const primary = entry.keys.filter(k => this.matchKeys(text, macros(k).trim(), entry)).length;
-        const secondary = entry.secondaryKeys.filter(k => this.matchKeys(text, macros(k).trim(), entry)).length;
+        const primary = entry.keys.filter(k => { const t = macros(k).trim(); return Boolean(t) && this.matchKeys(text, t, entry); }).length;
+        const secondary = entry.secondaryKeys.filter(k => { const t = macros(k).trim(); return Boolean(t) && this.matchKeys(text, t, entry); }).length;
         if (!entry.keys.length) {
             return 0;
         }
@@ -322,10 +323,9 @@ class TimedEffects {
     }
 
     check() {
-        if (!this.dryRun) {
-            this.checkType('sticky');
-            this.checkType('cooldown');
-        }
+        // state is already a deep clone, so dryRun accurately reflects active sticky/cooldown without mutating input.
+        this.checkType('sticky');
+        this.checkType('cooldown');
         for (const e of this.entries) {
             if (e.entry.timed.delay && this.chatLength < e.entry.timed.delay) {
                 this.active.delay.add(e.hash);
@@ -392,7 +392,10 @@ function filterByInclusionGroups(
         group.filter(x => timed.isActive('cooldown', x)).forEach(removeEntry);
         group.filter(x => timed.isActive('delay', x)).forEach(removeEntry);
     }
-    for (const [key, group] of Object.entries(grouped)) {
+    for (const [key, rawGroup] of Object.entries(grouped)) {
+        const alive = new Set(newEntries);
+        const group = rawGroup.filter(x => alive.has(x));
+        if (!group.length) continue;
         if (!input.settings.useGroupScoring && !group.some(x => x.entry.group.scoring)) continue;
         if (hasSticky.get(key)) continue;
         const scores = group.map(e => buffer.score(e.entry, state, input.macros));
@@ -401,15 +404,15 @@ function filterByInclusionGroups(
             const scored = group[i].entry.group.scoring ?? input.settings.useGroupScoring;
             if (scored && scores[i] < max) {
                 removeEntry(group[i]);
-                group.splice(i, 1);
-                scores.splice(i, 1);
-                i--;
             }
         }
     }
-    for (const [key, group] of Object.entries(grouped)) {
+    for (const [key, rawGroup] of Object.entries(grouped)) {
         if (hasSticky.get(key)) continue;
-        if ([...allActivated.values()].some(x => x.entry.group.names === key)) {
+        const alive = new Set(newEntries);
+        const group = rawGroup.filter(x => alive.has(x));
+        if (!group.length) continue;
+        if ([...allActivated.values()].some(x => groupNames(x).includes(key))) {
             removeAllBut(group, null);
             continue;
         }
@@ -465,7 +468,7 @@ export function scanLore(input: LoreScanInput): LoreScanResult {
         return empty;
     }
 
-    const delayLevels = [...new Set(sorted.filter(e => e.entry.recursion.delayUntil).map(e => e.entry.recursion.delayUntil))].sort((a, b) => a - b);
+    const delayLevels = [...new Set(sorted.filter(e => e.entry.enabled && e.entry.recursion.delayUntil).map(e => e.entry.recursion.delayUntil))].sort((a, b) => a - b);
     let currentDelayLevel = delayLevels.shift() ?? 0;
 
     let state: ScanState = ScanState.Initial;
@@ -518,8 +521,8 @@ export function scanLore(input: LoreScanInput): LoreScanResult {
 
             const text = buffer.get(entry, state);
             const primary = entry.keys.find(key => {
-                const k = input.macros(key);
-                return k && buffer.matchKeys(text, k.trim(), entry);
+                const k = input.macros(key).trim();
+                return Boolean(k) && buffer.matchKeys(text, k, entry);
             });
             if (!primary) continue;
 
@@ -533,8 +536,8 @@ export function scanLore(input: LoreScanInput): LoreScanResult {
             let hasAll = true;
             let matched = false;
             for (const key of entry.secondaryKeys) {
-                const k = input.macros(key);
-                const hit = Boolean(k) && buffer.matchKeys(text, k.trim(), entry);
+                const k = input.macros(key).trim();
+                const hit = Boolean(k) && buffer.matchKeys(text, k, entry);
                 if (hit) hasAny = true; else hasAll = false;
                 if (entry.logic === 'and_any' && hit) { matched = true; break; }
                 if (entry.logic === 'not_all' && !hit) { matched = true; break; }
@@ -562,6 +565,7 @@ export function scanLore(input: LoreScanInput): LoreScanResult {
         const textTokens = input.countTokens(allActivatedText);
         filterByInclusionGroups(newEntries, allActivated, buffer, state, timed, input);
 
+        const addedThisRound: ScanEntry[] = [];
         let ignoresBudget = newEntries.filter(e => e.entry.ignoreBudget).length;
         for (const e of newEntries) {
             ignoresBudget -= e.entry.ignoreBudget ? 1 : 0;
@@ -575,16 +579,17 @@ export function scanLore(input: LoreScanInput): LoreScanResult {
                 continue;
             }
             e.content = input.macros(e.content);
-            newContent += `${e.content}\n`;
-            if (!e.entry.ignoreBudget && textTokens + input.countTokens(newContent) >= budget) {
+            const candidate = `${newContent}${e.content}\n`;
+            if (!e.entry.ignoreBudget && textTokens + input.countTokens(candidate) >= budget) {
                 overflowed = true;
                 continue;
             }
+            newContent = candidate;
             allActivated.set(e.key, e);
+            addedThisRound.push(e);
         }
 
-        const successful = newEntries.filter(x => !failedProbability.has(x));
-        const forRecursion = successful.filter(x => !x.entry.recursion.prevent);
+        const forRecursion = addedThisRound.filter(x => !x.entry.recursion.prevent);
 
         if (settings.recursive && !overflowed && forRecursion.length) {
             nextState = ScanState.Recursion;
@@ -601,18 +606,17 @@ export function scanLore(input: LoreScanInput): LoreScanResult {
                 buffer.advanceScan();
             }
         }
-        if (nextState === ScanState.None && delayLevels.length) {
+        if (nextState === ScanState.None && settings.recursive && !overflowed && delayLevels.length) {
             nextState = ScanState.Recursion;
             currentDelayLevel = delayLevels.shift() ?? currentDelayLevel;
         }
 
         state = nextState;
         if (state) {
-            const text = forRecursion.map(x => x.content).join('\n');
-            if (text) {
-                buffer.addRecurse(text);
-                allActivatedText = text + '\n' + allActivatedText;
-            }
+            const recText = forRecursion.map(x => x.content).join('\n');
+            if (recText) buffer.addRecurse(recText);
+            const budgetText = addedThisRound.filter(x => !x.entry.ignoreBudget).map(x => x.content).join('\n');
+            if (budgetText) allActivatedText = budgetText + '\n' + allActivatedText;
         }
     }
 
@@ -659,6 +663,6 @@ export function scanLore(input: LoreScanInput): LoreScanResult {
     result.after = after.join('\n');
     result.depth = depthGroups;
     timed.setActivated(activated);
-    result.timed = timed.state;
+    result.timed = input.dryRun ? structuredClone(input.timed ?? { sticky: {}, cooldown: {} }) : timed.state;
     return result;
 }

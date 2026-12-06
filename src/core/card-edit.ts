@@ -63,11 +63,21 @@ export function parseCardEdits(block: string): CardEditOp[] {
         const body = current.lines.join('\n').replace(/^\n+|\s+$/g, '');
         ops.push({ action: current.action, target: current.target, body, ...(current.action === '替换' ? { pairs: parsePairs(body) } : {}) });
     };
+    let inDiff = false;
     for (const line of block.split('\n')) {
-        const m = line.match(HEADER);
+        if (current?.action === '替换') {
+            if (/^<{5,}/.test(line)) inDiff = true;
+            else if (inDiff && /^>{5,}/.test(line)) {
+                inDiff = false;
+                current.lines.push(line);
+                continue;
+            }
+        }
+        const m = !inDiff ? line.match(HEADER) : null;
         if (m) {
             flush();
             current = { action: m[1] as CardEditAction, target: m[2], lines: [] };
+            inDiff = false;
         } else if (current) {
             current.lines.push(line);
         }
@@ -99,7 +109,7 @@ export function protectedReason(entry: { title: string; content: string; extra?:
     if (/\[initvar\]/i.test(entry.title)) return '变量初始化';
     if (/\[mvu_update\]/i.test(entry.title)) return '变量规则';
     if (entry.content.includes('<%')) return '模板代码';
-    if (/{{\s*(?:format_\w+_variable|getvar|setvar|getglobalvar|setglobalvar)\b/i.test(entry.content)) return '变量显示';
+    if (/{{\s*(?:(?:format|get)_\w+_variable|(?:get|set|add|inc|dec|delete)(?:global)?var)\b/i.test(entry.content)) return '变量显示';
     return null;
 }
 

@@ -168,7 +168,11 @@ export function importStLorebook(raw: Record<string, unknown>, name: string, fil
 /** Imports a card-embedded `character_book`. */
 export function importCardBook(book: Record<string, unknown>, characterName: string, file: string): Lorebook {
     const now = Date.now();
-    const rawEntries = Array.isArray(book.entries) ? book.entries.filter(isRecord) : [];
+    const rawEntries = Array.isArray(book.entries)
+        ? book.entries.filter(isRecord)
+        : isRecord(book.entries)
+            ? Object.values(book.entries).filter(isRecord)
+            : [];
     const { entries: _entries, ...rest } = book;
     return {
         id: newId('lb'),

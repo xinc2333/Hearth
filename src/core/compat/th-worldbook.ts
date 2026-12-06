@@ -73,7 +73,7 @@ export function toThWorldbook(book: Lorebook): ThWorldbookEntry[] {
 }
 
 const keyText = (k: unknown) => (k instanceof RegExp ? String(k) : String(k ?? ''));
-const num = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) ? v : Number.isFinite(Number(v)) && v !== '' && v !== null ? Number(v) : fallback);
+const num = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) ? v : typeof v !== 'boolean' && v !== '' && v !== null && v !== undefined && !(typeof v === 'string' && v.trim() === '') && Number.isFinite(Number(v)) ? Number(v) : fallback);
 const nullableNum = (v: unknown, fallback: number | null) => (v === null ? null : v === undefined ? fallback : num(v, fallback ?? 0));
 
 /** The entry a written 酒馆助手 entry describes, starting from the stored one (or new defaults). */

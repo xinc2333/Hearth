@@ -68,6 +68,8 @@ export function asString(value: unknown, fallback = ''): string {
 }
 
 export function asNumber(value: unknown, fallback: number): number {
+    if (value === null || value === undefined || typeof value === 'boolean') return fallback;
+    if (typeof value === 'string' && value.trim() === '') return fallback;
     const n = typeof value === 'number' ? value : Number(value);
     return Number.isFinite(n) ? n : fallback;
 }

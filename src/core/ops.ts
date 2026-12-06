@@ -60,13 +60,22 @@ function resolveIndex(arr: unknown[], seg: PathSegment): number {
     return -1;
 }
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function assertSafeKey(seg: PathSegment) {
+    if (typeof seg === 'string' && UNSAFE_KEYS.has(seg)) {
+        throw new OpError(`Forbidden path segment: ${seg}`);
+    }
+}
+
 function child(container: unknown, seg: PathSegment): unknown {
     if (Array.isArray(container)) {
         const index = resolveIndex(container, seg);
         return index >= 0 ? container[index] : undefined;
     }
     if (container !== null && typeof container === 'object') {
-        return (container as Record<string, unknown>)[String(seg)];
+        const k = String(seg);
+        if (UNSAFE_KEYS.has(k) || !Object.hasOwn(container, k)) return undefined;
+        return (container as Record<string, unknown>)[k];
     }
     return undefined;
 }
@@ -82,21 +91,26 @@ export function getAt(doc: unknown, path: Path): unknown {
     return cur;
 }
 
-function parentOf(doc: unknown, path: Path, create: boolean): { parent: Container; key: PathSegment; created: Path | null } {
+function parentOf(doc: unknown, path: Path, create: boolean): { parent: Container; key: PathSegment; created: { path: Path; existed: boolean; previous: unknown } | null } {
     if (!path.length) {
         throw new OpError('Empty path');
     }
+    for (const seg of path) assertSafeKey(seg);
     let cur = doc;
-    let created: Path | null = null;
+    let created: { path: Path; existed: boolean; previous: unknown } | null = null;
     for (let i = 0; i < path.length - 1; i++) {
+        const k = String(path[i]);
         let next = child(cur, path[i]);
         if (next === undefined || next === null) {
             if (!create || Array.isArray(cur)) {
                 throw new OpError(`Path not found: ${formatPath(path.slice(0, i + 1))}`);
             }
+            const record = cur as Record<string, unknown>;
+            const existed = Object.hasOwn(record, k);
+            const previous = existed ? record[k] : undefined;
             next = typeof path[i + 1] === 'number' ? [] : {};
-            (cur as Record<string, unknown>)[String(path[i])] = next;
-            created ??= path.slice(0, i + 1);
+            record[k] = next;
+            created ??= { path: path.slice(0, i + 1), existed, previous };
         }
         if (typeof next !== 'object') {
             throw new OpError(`Not a container: ${formatPath(path.slice(0, i + 1))}`);
@@ -120,10 +134,10 @@ function applyOne(doc: unknown, op: Op): Op[] {
         case 'set': {
             const { parent, key, created } = parentOf(doc, op.path, true);
             if (created) {
-                // Undo removes the containers this op had to create.
+                // Undo removes or restores the first container this op had to replace/create.
                 const k = String(key);
                 (parent as Record<string, unknown>)[k] = structuredClone(op.value);
-                return [{ op: 'unset', path: created }];
+                return [created.existed ? { op: 'set', path: created.path, value: created.previous } : { op: 'unset', path: created.path }];
             }
             if (Array.isArray(parent)) {
                 const index = resolveIndex(parent, key);
@@ -132,7 +146,7 @@ function applyOne(doc: unknown, op: Op): Op[] {
                 }
                 const old = parent[index];
                 parent[index] = structuredClone(op.value);
-                return [{ op: 'set', path: op.path, value: old }];
+                return [{ op: 'set', path: stablePath(op.path.slice(0, -1), parent, index), value: old }];
             }
             const k = String(key);
             const existed = Object.hasOwn(parent, k);
@@ -163,7 +177,7 @@ function applyOne(doc: unknown, op: Op): Op[] {
             if (!Array.isArray(arr)) {
                 throw new OpError(`Not an array: ${formatPath(op.path)}`);
             }
-            const index = op.index === undefined || op.index < 0 || op.index > arr.length ? arr.length : op.index;
+            const index = op.index === undefined || !Number.isInteger(op.index) || op.index < 0 || op.index > arr.length ? arr.length : op.index;
             arr.splice(index, 0, structuredClone(op.value));
             return [{ op: 'unset', path: stablePath(op.path, arr, index) }];
         }
@@ -175,6 +189,9 @@ function applyOne(doc: unknown, op: Op): Op[] {
             const from = resolveIndex(parent, key);
             if (from < 0 || from >= parent.length) {
                 throw new OpError(`Array item not found: ${formatPath(op.path)}`);
+            }
+            if (!Number.isInteger(op.index)) {
+                throw new OpError(`Invalid move index: ${String(op.index)}`);
             }
             const to = Math.max(0, Math.min(parent.length - 1, op.index));
             const [item] = parent.splice(from, 1);

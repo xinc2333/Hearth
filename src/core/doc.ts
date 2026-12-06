@@ -71,7 +71,7 @@ export function outline(text: string): Section[] {
         const md = !tag && line.match(MD_HEADING);
         const bracket = !tag && !md && line.match(BRACKET_HEADING);
         const key = !tag && !md && !bracket && line.match(KEY);
-        if (tag && text.includes(`</${tag[2]}>`)) found = { name: tag[2], kind: 'tag', rank: 0, tag: tag[2] };
+        if (tag && lines.slice(i + 1).some(l => l.includes(`</${tag[2]}>`))) found = { name: tag[2], kind: 'tag', rank: 0, tag: tag[2] };
         else if (md) found = { name: md[3], kind: 'heading', rank: md[2].length };
         else if (bracket) found = { name: bracket[2].trim(), kind: 'heading', rank: 7 };
         else if (key && !/^https?$/i.test(key[2])) found = { name: key[2].trim(), kind: 'key', rank: 10 + column, block: BLOCK_SCALAR.test(key[3] ?? '') };
@@ -172,7 +172,7 @@ export function replaceSection(text: string, section: Section, body: string): st
     let next = reindent(body, section.indent);
     const first = next.find(l => l.trim())?.trim() ?? '';
     const headed = section.kind === 'tag'
-        ? first.startsWith(`<${section.name}`)
+        ? new RegExp(`^<${section.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[\\s>/]|$)`).test(first)
         : normalizeName(first.replace(/^-\s+/, '').split(/[:：]/)[0]) === normalizeName(section.name)
             || (section.kind === 'heading' && normalizeName(first) === normalizeName(section.name));
     if (!headed) {
@@ -183,7 +183,10 @@ export function replaceSection(text: string, section: Section, body: string): st
         } else if (section.kind === 'tag') {
             next = [heading, ...reindent(body, section.indent), ...lines.slice(section.end - 1, section.end)];
         } else {
-            const head = section.kind === 'key' ? heading.replace(/([:：])\s*.*$/, '$1') : heading;
+            const blockMatch = section.kind === 'key' ? heading.match(/([:：]\s*[|>][+-]?\d*)\s*$/) : null;
+            const head = section.kind === 'key'
+                ? (blockMatch ? heading.trimEnd() : heading.replace(/([:：])\s*.*$/, '$1'))
+                : heading;
             next = [head, ...reindent(body, section.indent + 2)];
         }
     }

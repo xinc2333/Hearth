@@ -72,7 +72,7 @@ export function presetFeatures(preset: Preset): ReplyFeatures {
     for (const p of preset.prompts) {
         if (!enabled.has(p.id)) continue;
         const conditions = entryConditions(p.content).map(c => c.replace(/^!/, ''));
-        if (conditions.includes('chat')) out.chat = true;
+        if (conditions.includes('chat') || conditions.includes('theater')) out.chat = true;
         if (conditions.includes('deepthink')) out.deepThink = true;
         if (conditions.includes('note') || NOTE_MACRO.test(p.content)) out.note = true;
     }
