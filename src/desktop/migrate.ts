@@ -4,7 +4,8 @@
 import { cpSync, existsSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 
-const MARKERS = ['settings.json', 'journal.jsonl', 'chats', 'characters'];
+// Require at least one Hearth-specific directory or journal so generic folders (e.g. .vscode with settings.json) are not mistaken for Hearth data.
+const MARKERS = ['journal.jsonl', 'chats', 'characters', 'lorebooks', 'presets'];
 
 function isDataDir(dir: string): boolean {
     try {

@@ -38,9 +38,12 @@ export function resolveSource(link: string): ((file: string) => string) | null {
     let base: string;
     if (url.hostname === 'github.com' && parts.length >= 2) {
         const [owner, repo, kind, ref, ...folder] = parts;
-        const branch = kind === 'tree' || kind === 'blob' ? ref : 'HEAD';
-        const dir = kind === 'tree' || kind === 'blob' ? folder.filter(p => p !== 'manifest.json') : [];
-        base = `https://raw.githubusercontent.com/${owner}/${repo.replace(/\.git$/, '')}/${branch}/${dir.map(encodeURIComponent).join('/')}`;
+        const isTree = kind === 'tree' || kind === 'blob';
+        if (isTree && !ref) return null;
+        const branch = isTree ? ref : 'HEAD';
+        const dir = isTree ? folder.filter(p => p !== 'manifest.json') : [];
+        const safeSeg = (s: string) => { try { return encodeURIComponent(decodeURIComponent(s)); } catch { return encodeURIComponent(s); } };
+        base = `https://raw.githubusercontent.com/${owner}/${repo.replace(/\.git$/, '')}/${branch}/${dir.map(safeSeg).join('/')}`;
     } else {
         base = `${url.origin}${url.pathname.replace(/\/manifest\.json$/, '')}`;
     }
@@ -52,12 +55,31 @@ function safeFile(file: string): boolean {
     return typeof file === 'string' && Boolean(file) && !file.startsWith('/') && !file.includes('\\') && !file.split('/').some(p => p === '..' || p === '' || p === '.');
 }
 
-async function fetchText(url: string): Promise<string> {
+const PLUGIN_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+async function renameWithRetry(from: string, to: string) {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            await rename(from, to);
+            return;
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (attempt >= 5 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error;
+            await new Promise(r => setTimeout(r, 80 * (attempt + 1)));
+        }
+    }
+}
+
+async function fetchBytes(url: string): Promise<Buffer> {
     const res = await fetch(url, { signal: AbortSignal.timeout(30_000), headers: { 'Cache-Control': 'no-cache' } });
     if (!res.ok) {
         throw new Error(res.status === 404 ? `找不到 ${url}（链接不对，或者仓库不是公开的）` : `下载失败（${res.status}）：${url}`);
     }
-    return res.text();
+    return Buffer.from(await res.arrayBuffer());
+}
+
+async function fetchText(url: string): Promise<string> {
+    return (await fetchBytes(url)).toString('utf8');
 }
 
 export async function fetchManifest(link: string): Promise<{ manifest: PluginManifest; file: (name: string) => string }> {
@@ -71,6 +93,7 @@ export async function fetchManifest(link: string): Promise<{ manifest: PluginMan
         throw error;
     }
     if (!manifest?.id || !manifest.version) throw new Error('manifest.json 缺少 id 或 version');
+    if (typeof manifest.id !== 'string' || !PLUGIN_ID.test(manifest.id)) throw new Error('manifest.json 的 id 格式不合法');
     return { manifest, file };
 }
 
@@ -80,12 +103,29 @@ export class PluginUpdater {
     private dir: string;
     private hearthVersion: string;
     private waitIdle: () => Promise<void>;
+    private locks = new Map<string, Promise<unknown>>();
+    private activeCount = 0;
 
     constructor(host: PluginHost, installedDir: string, hearthVersion: string, waitIdle: () => Promise<void>) {
         this.host = host;
         this.dir = installedDir;
         this.hearthVersion = hearthVersion;
         this.waitIdle = waitIdle;
+    }
+
+    busy(): boolean {
+        return this.activeCount > 0;
+    }
+
+    private serialized<T>(id: string, task: () => Promise<T>): Promise<T> {
+        const prev = this.locks.get(id) ?? Promise.resolve();
+        const run = prev.catch(() => {}).then(async () => {
+            this.activeCount++;
+            try { return await task(); } finally { this.activeCount--; }
+        });
+        this.locks.set(id, run);
+        run.finally(() => { if (this.locks.get(id) === run) this.locks.delete(id); }).catch(() => {});
+        return run;
     }
 
     /** Downloads a plugin into a staging folder and returns it. */
@@ -99,7 +139,7 @@ export class PluginUpdater {
             for (const name of files) {
                 const target = path.join(staging, ...name.split('/'));
                 await mkdir(path.dirname(target), { recursive: true });
-                await writeFile(target, await fetchText(file(name)));
+                await writeFile(target, await fetchBytes(file(name)));
             }
             readManifest(staging);
             return staging;
@@ -117,17 +157,27 @@ export class PluginUpdater {
         await this.waitIdle();
         const target = path.join(this.dir, id);
         const previous = path.join(this.dir, '.previous', id);
-        await rm(previous, { recursive: true, force: true });
-        if (existsSync(target)) {
-            await mkdir(path.dirname(previous), { recursive: true });
-            await rename(target, previous);
+        let movedOld = false;
+        try {
+            await rm(previous, { recursive: true, force: true });
+            if (existsSync(target)) {
+                await mkdir(path.dirname(previous), { recursive: true });
+                await renameWithRetry(target, previous);
+                movedOld = true;
+            }
+            await renameWithRetry(staging, target);
+        } catch (error) {
+            await rm(staging, { recursive: true, force: true }).catch(() => {});
+            if (movedOld && !existsSync(target) && existsSync(previous)) {
+                await renameWithRetry(previous, target).catch(() => {});
+            }
+            return { ok: false, error: (error as Error).message };
         }
-        await rename(staging, target);
         const info = await this.host.loadFolder(target, 'installed');
         if (!info.error) return { ok: true };
         await rm(target, { recursive: true, force: true });
         if (existsSync(previous)) {
-            await rename(previous, target);
+            await renameWithRetry(previous, target);
             await this.host.loadFolder(target, 'installed');
         } else {
             await this.reloadBuiltin(id);
@@ -148,58 +198,70 @@ export class PluginUpdater {
 
     /** Checks one plugin's source; installs the newer version unless `apply` is false. */
     async update(id: string, apply = true): Promise<UpdateStatus> {
-        const info = this.host.plugins.get(id);
-        const status: UpdateStatus = { ...this.status.get(id), checkedAt: Date.now(), error: undefined };
-        this.status.set(id, status);
-        if (!info?.manifest.repository) {
-            status.error = '这个插件没有提供更新地址';
-            return status;
-        }
-        try {
-            const { manifest, file } = await fetchManifest(info.manifest.repository);
-            if (manifest.id !== id) throw new Error(`更新地址里的插件是 ${manifest.id}，不是 ${id}`);
-            status.latest = manifest.version;
-            if (!apply || compareVersions(manifest.version, info.manifest.version) <= 0) return status;
-            if (!satisfies(this.hearthVersion, manifest.hearth)) {
-                status.error = `新版本 ${manifest.version} 需要 Hearth ${manifest.hearth}，请先更新 Hearth`;
+        return this.serialized(id, async () => {
+            const info = this.host.plugins.get(id);
+            const status: UpdateStatus = { ...this.status.get(id), checkedAt: Date.now(), error: undefined };
+            this.status.set(id, status);
+            if (!info?.manifest.repository) {
+                status.error = '这个插件没有提供更新地址';
                 return status;
             }
-            const from = info.manifest.version;
-            const result = await this.activate(id, await this.download(manifest, file));
-            if (!result.ok) throw new Error(`新版本 ${manifest.version} 无法加载（${result.error}），已退回 ${from}`);
-            Object.assign(status, { updatedFrom: from, updatedAt: Date.now() });
-            console.log(`[plugins] ${id} 已从 ${from} 更新到 ${manifest.version}`);
-        } catch (error) {
-            status.error = (error as Error).message;
-        }
-        return status;
+            try {
+                const { manifest, file } = await fetchManifest(info.manifest.repository);
+                if (manifest.id !== id) throw new Error(`更新地址里的插件是 ${manifest.id}，不是 ${id}`);
+                status.latest = manifest.version;
+                if (!apply || compareVersions(manifest.version, info.manifest.version) <= 0) return status;
+                if (!satisfies(this.hearthVersion, manifest.hearth)) {
+                    status.error = `新版本 ${manifest.version} 需要 Hearth ${manifest.hearth}，请先更新 Hearth`;
+                    return status;
+                }
+                const from = info.manifest.version;
+                const result = await this.activate(id, await this.download(manifest, file));
+                if (!result.ok) throw new Error(`新版本 ${manifest.version} 无法加载（${result.error}），已退回 ${from}`);
+                Object.assign(status, { updatedFrom: from, updatedAt: Date.now() });
+                console.log(`[plugins] ${id} 已从 ${from} 更新到 ${manifest.version}`);
+            } catch (error) {
+                status.error = (error as Error).message;
+            }
+            return status;
+        });
     }
 
     /** Installs a plugin from a link (or updates it, if a plugin with the same id exists). */
     async install(link: string): Promise<PluginManifest> {
         const { manifest, file } = await fetchManifest(link);
-        if (!satisfies(this.hearthVersion, manifest.hearth)) throw new Error(`这个插件需要 Hearth ${manifest.hearth}，当前是 ${this.hearthVersion}`);
-        const existing = this.host.plugins.get(manifest.id);
-        if (existing && !existing.error && compareVersions(manifest.version, existing.manifest.version) < 0) {
-            throw new Error(`已经装有更新的版本 ${existing.manifest.version}`);
-        }
-        const staging = await this.download(manifest, file);
-        // Remember where it came from, so it can update itself later.
-        const saved = readManifest(staging);
-        if (!saved.repository) await writeFile(path.join(staging, 'manifest.json'), JSON.stringify({ ...saved, repository: link }, null, 2));
-        const result = await this.activate(manifest.id, staging);
-        if (!result.ok) throw new Error(`插件无法加载：${result.error}`);
-        return manifest;
+        return this.serialized(manifest.id, async () => {
+            if (!satisfies(this.hearthVersion, manifest.hearth)) throw new Error(`这个插件需要 Hearth ${manifest.hearth}，当前是 ${this.hearthVersion}`);
+            const existing = this.host.plugins.get(manifest.id);
+            if (existing && !existing.error && compareVersions(manifest.version, existing.manifest.version) < 0) {
+                throw new Error(`已经装有更新的版本 ${existing.manifest.version}`);
+            }
+            const staging = await this.download(manifest, file);
+            try {
+                // Remember where it came from, so it can update itself later.
+                const saved = readManifest(staging);
+                if (!saved.repository) await writeFile(path.join(staging, 'manifest.json'), JSON.stringify({ ...saved, repository: link }, null, 2));
+                const result = await this.activate(manifest.id, staging);
+                if (!result.ok) throw new Error(`插件无法加载：${result.error}`);
+                this.status.delete(manifest.id);
+                return manifest;
+            } catch (error) {
+                await rm(staging, { recursive: true, force: true }).catch(() => {});
+                throw error;
+            }
+        });
     }
 
     /** Removes an installed plugin or a downloaded update; a built-in copy, if any, takes over. */
     async remove(id: string) {
-        await this.waitIdle();
-        this.host.unload(id);
-        await rm(path.join(this.dir, id), { recursive: true, force: true });
-        await rm(path.join(this.dir, '.previous', id), { recursive: true, force: true });
-        this.status.delete(id);
-        await this.reloadBuiltin(id);
+        return this.serialized(id, async () => {
+            await this.waitIdle();
+            this.host.unload(id);
+            await rm(path.join(this.dir, id), { recursive: true, force: true });
+            await rm(path.join(this.dir, '.previous', id), { recursive: true, force: true });
+            this.status.delete(id);
+            await this.reloadBuiltin(id);
+        });
     }
 
     /** Updates every plugin whose automatic updates are on. */

@@ -156,7 +156,12 @@ export function buildEditPrompt(args: {
     ];
     for (const f of fields) {
         const text = fieldText(character, f.key);
-        if (!text.trim()) continue;
+        if (!text.trim()) {
+            // Empty fields are explicitly listed in the directory, so the AI is allowed to fill them in.
+            shown.add(fieldKey(f.key));
+            snapshot.set(fieldKey(f.key), text);
+            continue;
+        }
         const mentioned = request.includes(f.label) || recentEdits.includes(`角色卡 › ${f.label}`);
         candidates.push({ key: fieldKey(f.key), address: `角色卡 › ${f.label}`, head: `角色卡 › ${f.label}`, text, tokens: estimateTokens(text), score: (mentioned ? 100 : 0) + (f.key === 'name' ? 50 : 10) });
     }
@@ -169,24 +174,27 @@ export function buildEditPrompt(args: {
     const empty = fields.filter(f => !fieldText(character, f.key).trim()).map(f => f.label);
     if (empty.length) directory.push(`（空字段：${empty.join('、')}）`);
 
+    const multiOwn = books.filter(b => exclusiveBook(store, character.id, b.id)).length > 1;
+    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const readonly = new Map<string, string>();
     for (const book of books) {
         const own = exclusiveBook(store, character.id, book.id);
+        const prefix = own && !multiOwn ? '世界书' : `世界书「${book.name}」`;
         directory.push('', `【世界书「${book.name}」】${own ? '' : '（和其他角色共用，只读）'}`);
         for (const entry of book.entries) {
             const why = !own ? '共用世界书' : protectedReason(entry);
             const trigger = entry.activation === 'constant' ? '常驻' : `关键词：${entry.keys.slice(0, 6).join('、') || '无'}`;
-            directory.push(`- 世界书#${entry.id}「${entry.title || '未命名'}」${trigger} · ${POSITION_LABEL[entry.position] ?? entry.position} · ${entry.content.length} 字${entry.enabled ? '' : ' · 已停用'}${why ? ` · 只读（${why}）` : ''}`);
+            directory.push(`- ${prefix}#${entry.id}「${entry.title || '未命名'}」${trigger} · ${POSITION_LABEL[entry.position] ?? entry.position} · ${entry.content.length} 字${entry.enabled ? '' : ' · 已停用'}${why ? ` · 只读（${why}）` : ''}`);
             if (why) {
                 readonly.set(entryKey(book, entry), why);
                 continue;
             }
             const words = [entry.title, ...entry.keys].filter(w => w && w.length >= 2);
-            const mentioned = new RegExp(`#${entry.id}(?!\\d)`).test(request + recentEdits) || words.some(w => request.includes(w));
+            const mentioned = new RegExp(`#${esc(entry.id)}(?!\\d)`).test(request + recentEdits) || words.some(w => request.includes(w));
             candidates.push({
                 key: entryKey(book, entry),
-                address: `世界书#${entry.id}`,
-                head: `世界书#${entry.id}「${entry.title || '未命名'}」 ${trigger}`,
+                address: `${prefix}#${entry.id}`,
+                head: `${prefix}#${entry.id}「${entry.title || '未命名'}」 ${trigger}`,
                 text: entry.content,
                 tokens: estimateTokens(entry.content),
                 score: (mentioned ? 100 : 0) + (entry.enabled ? 5 : 0),
@@ -325,6 +333,7 @@ export async function applyCardEdits(store: Store, characterId: string, text: st
     const original = { character: structuredClone(character), books: structuredClone(books) };
     const results: CardEditResult[] = [];
     const created = new Set<string>();
+    const deletedGreetings = new Set<number>();
     let working = character;
     const taskOps: Op[] = [];
 
@@ -348,6 +357,8 @@ export async function applyCardEdits(store: Store, characterId: string, text: st
             const readonly = prompt.snapshot.get(`readonly:${key}`) ?? (!exclusiveBook(store, characterId, t.book.id) ? '共用世界书' : protectedReason(t.entry));
             if (readonly) return `只读（${readonly}）`;
             if (created.has(key)) return null;
+        } else if (created.has(key)) {
+            return null;
         }
         if (needShown && !prompt.shown.has(key)) return '这一处没有给出全文，没有修改';
         const before = prompt.snapshot.get(key);
@@ -366,6 +377,7 @@ export async function applyCardEdits(store: Store, characterId: string, text: st
             try {
                 const out = await owned.task.apply({ action: op.action, path: owned.path, body: op.body }, { ...tasks!.ctx, character: working });
                 working = applyOps(working, out.ops).doc;
+                character.extra = structuredClone(working.extra);
                 taskOps.push(...out.ops);
                 Object.assign(result, { ok: true, label: out.label ?? owned.task.address, before: out.before, after: out.after });
             } catch (error) {
@@ -383,8 +395,10 @@ export async function applyCardEdits(store: Store, characterId: string, text: st
         try {
             if (op.action === '新增' && (target.kind === 'book' || target.kind === 'greetings')) {
                 if (target.kind === 'greetings') {
+                    const idx = character.fields.alternateGreetings.length;
                     character.fields.alternateGreetings.push(op.body);
-                    Object.assign(result, { ok: true, label: `角色卡 › 备选开场白${character.fields.alternateGreetings.length}`, after: op.body });
+                    created.add(fieldKey(`alternateGreetings.${idx}`));
+                    Object.assign(result, { ok: true, label: `角色卡 › 备选开场白${idx + 1}`, after: op.body });
                     continue;
                 }
                 if (!exclusiveBook(store, characterId, target.book.id)) throw new Error('只读（共用世界书）');
@@ -409,16 +423,21 @@ export async function applyCardEdits(store: Store, characterId: string, text: st
                 const { fields } = parseFields(op.body);
                 if (!Object.keys(fields).length) throw new Error('没有看懂要设置什么');
                 const before = describeSettings(target.entry);
-                applySettings(target.entry, fields);
+                const draft = structuredClone(target.entry);
+                applySettings(draft, fields);
+                Object.assign(target.entry, draft);
                 Object.assign(result, { ok: true, before, after: describeSettings(target.entry) });
                 continue;
             }
             if (op.action === '删除' && !target.path.length) {
                 if (target.kind === 'field') {
                     if (!target.key.startsWith('alternateGreetings.')) throw new Error('角色卡字段不能删除，可以改写成空');
+                    const why = blocked(target, false);
+                    if (why && !why.startsWith('这一处')) throw new Error(why);
                     const i = Number(target.key.split('.')[1]);
+                    if (deletedGreetings.has(i)) throw new Error(`备选开场白${i + 1}已删除`);
                     result.before = character.fields.alternateGreetings[i];
-                    character.fields.alternateGreetings.splice(i, 1);
+                    deletedGreetings.add(i);
                 } else {
                     const why = blocked(target, false);
                     if (why && !why.startsWith('这一处')) throw new Error(why);
@@ -427,6 +446,9 @@ export async function applyCardEdits(store: Store, characterId: string, text: st
                 }
                 result.ok = true;
                 continue;
+            }
+            if (target.kind === 'field' && target.key.startsWith('alternateGreetings.') && deletedGreetings.has(Number(target.key.split('.')[1]))) {
+                throw new Error(`${target.label}已删除`);
             }
             const why = blocked(target, true);
             if (why) throw new Error(why);
@@ -460,6 +482,10 @@ export async function applyCardEdits(store: Store, characterId: string, text: st
             result.ok = false;
             result.reason = (error as Error).message;
         }
+    }
+
+    if (deletedGreetings.size) {
+        character.fields.alternateGreetings = character.fields.alternateGreetings.filter((_g, i) => !deletedGreetings.has(i));
     }
 
     // One change set per resource that changed.
@@ -517,7 +543,9 @@ function applySettings(entry: LoreEntry, fields: Record<string, string>) {
     }
     const num = (name: string) => {
         if (fields[name] === undefined) return undefined;
-        const n = Number(fields[name].replace(/[^\d.-]/g, ''));
+        const cleaned = fields[name].replace(/[^\d.-]/g, '');
+        if (!cleaned) throw new Error(`${name}需要是数字`);
+        const n = Number(cleaned);
         if (!Number.isFinite(n)) throw new Error(`${name}需要是数字`);
         return n;
     };

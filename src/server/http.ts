@@ -2,6 +2,8 @@ import { createReadStream, existsSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 
+import { OpError } from '../core/ops.ts';
+
 export interface Req {
     raw: IncomingMessage;
     params: Record<string, string>;
@@ -39,12 +41,24 @@ export class Router {
     delete(p: string, h: Handler) { this.on('DELETE', p, h); }
 
     async handle(raw: IncomingMessage, res: ServerResponse): Promise<boolean> {
-        const url = new URL(raw.url ?? '/', 'http://localhost');
+        let url: URL;
+        try {
+            url = new URL(raw.url ?? '/', 'http://localhost');
+        } catch {
+            sendJson(res, { error: '请求地址格式不正确' }, 400);
+            return true;
+        }
         for (const route of this.routes) {
             if (route.method !== raw.method) continue;
             const m = url.pathname.match(route.pattern);
             if (!m) continue;
-            const params = Object.fromEntries(route.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
+            let params: Record<string, string>;
+            try {
+                params = Object.fromEntries(route.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
+            } catch {
+                sendJson(res, { error: '请求参数编码不正确' }, 400);
+                return true;
+            }
             let cached: Buffer | null = null;
             const body = async () => {
                 if (cached) return cached;
@@ -62,7 +76,12 @@ export class Router {
                 raw, params, query: url.searchParams, body,
                 json: async () => {
                     const buf = await body();
-                    return buf.length ? JSON.parse(buf.toString('utf8')) : {};
+                    if (!buf.length) return {};
+                    try {
+                        return JSON.parse(buf.toString('utf8'));
+                    } catch {
+                        throw Object.assign(new Error('请求内容不是有效的 JSON'), { status: 400 });
+                    }
                 },
             };
             try {
@@ -71,7 +90,7 @@ export class Router {
                     sendJson(res, out === undefined ? { ok: true } : out);
                 }
             } catch (error) {
-                const status = (error as { status?: number }).status ?? 500;
+                const status = (error as { status?: number }).status ?? (error instanceof OpError ? 400 : 500);
                 if (status >= 500) console.error(error);
                 if (!res.headersSent) {
                     sendJson(res, { error: (error as Error).message }, status);
@@ -119,13 +138,23 @@ const MIME: Record<string, string> = {
 };
 
 export function serveFile(res: ServerResponse, file: string, cache = false) {
-    if (!existsSync(file) || !statSync(file).isFile()) {
+    try {
+        if (!existsSync(file) || !statSync(file).isFile()) {
+            return false;
+        }
+    } catch {
         return false;
     }
+    const stream = createReadStream(file);
+    stream.on('error', () => {
+        if (!res.headersSent) res.writeHead(404).end();
+        else if (!res.writableEnded) res.end();
+    });
+    res.on('close', () => stream.destroy());
     res.writeHead(200, {
         'Content-Type': MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream',
         'Cache-Control': cache ? 'public, max-age=31536000, immutable' : 'no-cache',
     });
-    createReadStream(file).pipe(res);
+    stream.pipe(res);
     return true;
 }

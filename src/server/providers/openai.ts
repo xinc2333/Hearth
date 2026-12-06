@@ -76,9 +76,13 @@ export function geminiSystemMessages(messages: unknown): unknown {
     let lead = 0;
     while (lead < messages.length && messages[lead]?.role === 'system') lead++;
     const head = messages.slice(0, lead).map(m => messageText(m.content)).filter(s => s.trim());
+    const tail = messages.slice(lead).flatMap(m => {
+        if (m?.role !== 'system') return [m];
+        return messageText(m.content).trim() ? [{ ...m, role: 'user' }] : [];
+    });
     return [
         ...(head.length ? [{ role: 'system', content: head.join('\n\n') }] : []),
-        ...messages.slice(lead).map(m => (m?.role === 'system' ? { ...m, role: 'user' } : m)),
+        ...tail,
     ];
 }
 
@@ -92,6 +96,7 @@ const isGemini = (conn: Pick<Connection, 'baseUrl'>) => normalizeBase(conn.baseU
 export class GeminiThoughts {
     private state: 'start' | 'thought' | 'text' = 'start';
     private held = '';
+    private trimLead = false;
 
     push(chunk: string): { reasoning: string; text: string } {
         let rest = this.held + chunk;
@@ -115,8 +120,13 @@ export class GeminiThoughts {
                 return { reasoning, text };
             }
             reasoning = rest.slice(0, end);
-            rest = rest.slice(end + 10).replace(/^\s+/, '');
+            rest = rest.slice(end + 10);
             this.state = 'text';
+            this.trimLead = true;
+        }
+        if (this.trimLead) {
+            rest = rest.replace(/^\s+/, '');
+            if (rest) this.trimLead = false;
         }
         text += rest;
         return { reasoning, text };
@@ -181,7 +191,13 @@ async function postChat(conn: Connection, key: string | undefined, body: Record<
     if (named && conn.sendNames === false) return send(withoutNames(body, names));
     const res = await send(body);
     if (res.ok || !named || (res.status !== 400 && res.status !== 422)) return res;
-    const retry = await send(withoutNames(body, names));
+    let retry: Response;
+    try {
+        retry = await send(withoutNames(body, names));
+    } catch (error) {
+        void res.body?.cancel().catch(() => {});
+        throw error;
+    }
     if (!retry.ok) {
         // Something else is wrong: report the original answer.
         void retry.body?.cancel().catch(() => {});
@@ -209,7 +225,18 @@ export function buildBody(conn: Connection, req: ChatRequest, stream: boolean): 
     if (stream) body.stream_options = { include_usage: true };
     // Gemini thinks by default but sends its thoughts only when asked; the preset's 显示思考 asks.
     if (isGemini(conn) && req.preset.behavior?.showThoughts !== false) body.extra_body = { google: { thinking_config: { include_thoughts: true } } };
-    return { ...body, ...(req.extra ?? {}), ...(conn.extraBody ?? {}) };
+    const merged: Record<string, unknown> = { ...body, ...(req.extra ?? {}), ...(conn.extraBody ?? {}) };
+    // Preserve Gemini thinking_config if extraBody supplies sibling fields under extra_body / extra_body.google.
+    const baseExtra = body.extra_body as Record<string, any> | undefined;
+    const userExtra = conn.extraBody?.extra_body as Record<string, any> | undefined;
+    if (baseExtra?.google && userExtra && typeof userExtra === 'object') {
+        merged.extra_body = {
+            ...baseExtra,
+            ...userExtra,
+            google: { ...baseExtra.google, ...(userExtra.google && typeof userExtra.google === 'object' ? userExtra.google : {}) },
+        };
+    }
+    return merged;
 }
 
 function headers(conn: Pick<Connection, 'extraHeaders'>, key: string | undefined): Record<string, string> {
@@ -232,16 +259,25 @@ async function errorText(res: Response): Promise<string> {
     }
 }
 
+async function parseJsonResponse(res: Response): Promise<Record<string, any>> {
+    const raw = await res.text();
+    try {
+        const json = JSON.parse(raw);
+        if (json && typeof json === 'object') return json as Record<string, any>;
+    } catch { /* fall through */ }
+    throw new Error(`接口返回的不是有效的 JSON：${raw.slice(0, 200) || res.statusText}`);
+}
+
 /** `prepared`: the final request body (after plugins' request hooks); built from `req` when absent. */
 export async function* streamChat(conn: Connection, key: string | undefined, req: ChatRequest, signal: AbortSignal, prepared?: Record<string, unknown>, hooks?: ProviderHooks): AsyncGenerator<StreamEvent> {
     const stream = prepared ? prepared.stream !== false : req.preset.context.stream;
     const res = await postChat(conn, key, prepared ?? buildBody(conn, req, stream), signal, req.names, hooks);
     if (!res.ok) {
-        throw new Error(`接口返回 ${res.status}：${await errorText(res)}`);
+        throw Object.assign(new Error(`接口返回 ${res.status}：${await errorText(res)}`), { status: res.status });
     }
     const type = res.headers.get('content-type') ?? '';
     if (!stream || !type.includes('event-stream') || !res.body) {
-        const json = await res.json() as Record<string, any>;
+        const json = await parseJsonResponse(res);
         if (json.error) throw new Error(json.error.message ?? JSON.stringify(json.error));
         const choice = json.choices?.[0] ?? {};
         const split = splitThoughts(conn, String(choice.message?.content ?? choice.text ?? ''));
@@ -259,60 +295,119 @@ export async function* streamChat(conn: Connection, key: string | undefined, req
     let buffer = '';
     let finish: 'stop' | 'length' = 'stop';
     let usage: unknown;
-    const seenCalls = new Set<number>();
+    // Stream the first tool call live; buffer any concurrent secondary tool calls so fragments never interleave.
+    let activeCallKey: string | null = null;
+    let activeCallHeaderSent = false;
+    let anonCallSeq = 0;
+    const idByIndex = new Map<number, string>();
+    const bufferedCalls = new Map<string, { name: string; args: string }>();
     const thoughts = isGemini(conn) ? new GeminiThoughts() : null;
-    while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nl: number;
-        while ((nl = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, nl).trim();
-            buffer = buffer.slice(nl + 1);
-            if (!line.startsWith('data:')) continue;
-            const data = line.slice(5).trim();
-            if (data === '[DONE]') {
-                const held = thoughts?.flush();
-                if (held?.reasoning) yield { type: 'reasoning', text: held.reasoning };
-                if (held?.text) yield { type: 'text', text: held.text };
-                yield { type: 'done', finish, usage };
-                return;
-            }
-            let json: Record<string, any>;
-            try {
-                json = JSON.parse(data);
-            } catch {
-                continue;
-            }
-            if (json.error) throw new Error(json.error.message ?? JSON.stringify(json.error));
-            if (json.usage) usage = json.usage;
-            const choice = json.choices?.[0];
-            if (!choice) continue;
-            const delta = choice.delta ?? {};
-            const reasoning = delta.reasoning_content ?? delta.reasoning;
-            if (reasoning) yield { type: 'reasoning', text: String(reasoning) };
-            if (delta.content) {
-                const part = thoughts ? thoughts.push(String(delta.content)) : { reasoning: '', text: String(delta.content) };
-                if (part.reasoning) yield { type: 'reasoning', text: part.reasoning };
-                if (part.text) yield { type: 'text', text: part.text };
-            }
-            // Tool-call replies (presets that answer through a reply tool) stream as text in the
-            // "<|tool_call|>name\n{json}" shape; normalizeModelOutput turns the JSON into tagged text.
-            for (const call of delta.tool_calls ?? []) {
-                const index = Number(call.index ?? 0);
-                if (!seenCalls.has(index)) {
-                    seenCalls.add(index);
-                    yield { type: 'text', text: `\n<|tool_call|>${call.function?.name ?? ''}\n` };
-                }
-                if (call.function?.arguments) yield { type: 'text', text: String(call.function.arguments) };
-            }
-            if (choice.finish_reason === 'length') finish = 'length';
+    const eventsFromLine = (line: string): { events: StreamEvent[]; done?: boolean } => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) return { events: [] };
+        const data = trimmed.slice(5).trim();
+        if (data === '[DONE]') return { events: [], done: true };
+        let json: Record<string, any>;
+        try {
+            json = JSON.parse(data);
+        } catch {
+            return { events: [] };
         }
+        if (json.error) throw new Error(json.error.message ?? JSON.stringify(json.error));
+        if (json.usage) usage = json.usage;
+        const choice = json.choices?.[0];
+        if (!choice) return { events: [] };
+        const events: StreamEvent[] = [];
+        const delta = choice.delta ?? {};
+        const reasoning = delta.reasoning_content ?? delta.reasoning;
+        if (reasoning) events.push({ type: 'reasoning', text: String(reasoning) });
+        if (delta.content) {
+            const part = thoughts ? thoughts.push(String(delta.content)) : { reasoning: '', text: String(delta.content) };
+            if (part.reasoning) events.push({ type: 'reasoning', text: part.reasoning });
+            if (part.text) events.push({ type: 'text', text: part.text });
+        }
+        for (const call of delta.tool_calls ?? []) {
+            const held = thoughts?.flush();
+            if (held?.reasoning) events.push({ type: 'reasoning', text: held.reasoning });
+            if (held?.text) events.push({ type: 'text', text: held.text });
+            const hasIdx = call.index !== undefined && call.index !== null;
+            let key: string;
+            if (hasIdx) {
+                const idx = Number(call.index);
+                const prevId = idByIndex.get(idx);
+                if (call.id && prevId && call.id !== prevId) {
+                    key = `id:${call.id}`;
+                } else {
+                    if (call.id) idByIndex.set(idx, String(call.id));
+                    key = `idx:${idx}`;
+                }
+            } else if (call.id) {
+                key = `id:${call.id}`;
+            } else if (call.function?.name) {
+                key = `anon:${++anonCallSeq}`;
+            } else {
+                key = activeCallKey ?? `anon:${++anonCallSeq}`;
+            }
+            if (activeCallKey === null) activeCallKey = key;
+            if (key === activeCallKey) {
+                if (!activeCallHeaderSent) {
+                    activeCallHeaderSent = true;
+                    events.push({ type: 'text', text: `\n<|tool_call|>${call.function?.name ?? ''}\n` });
+                }
+                if (call.function?.arguments) events.push({ type: 'text', text: String(call.function.arguments) });
+            } else {
+                const slot = bufferedCalls.get(key) ?? { name: '', args: '' };
+                if (call.function?.name) slot.name = String(call.function.name);
+                if (call.function?.arguments) slot.args += String(call.function.arguments);
+                bufferedCalls.set(key, slot);
+            }
+        }
+        if (choice.finish_reason === 'length') finish = 'length';
+        return { events };
+    };
+    const drainTail = (): StreamEvent[] => {
+        const events: StreamEvent[] = [];
+        const held = thoughts?.flush();
+        if (held?.reasoning) events.push({ type: 'reasoning', text: held.reasoning });
+        if (held?.text) events.push({ type: 'text', text: held.text });
+        for (const slot of bufferedCalls.values()) {
+            events.push({ type: 'text', text: `\n<|tool_call|>${slot.name}\n${slot.args}` });
+        }
+        bufferedCalls.clear();
+        return events;
+    };
+    let finished = false;
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let nl: number;
+            while ((nl = buffer.indexOf('\n')) >= 0) {
+                const line = buffer.slice(0, nl);
+                buffer = buffer.slice(nl + 1);
+                const parsed = eventsFromLine(line);
+                for (const ev of parsed.events) yield ev;
+                if (parsed.done) {
+                    for (const ev of drainTail()) yield ev;
+                    finished = true;
+                    yield { type: 'done', finish, usage };
+                    return;
+                }
+            }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+            const parsed = eventsFromLine(buffer);
+            for (const ev of parsed.events) yield ev;
+        }
+        for (const ev of drainTail()) yield ev;
+        finished = true;
+        yield { type: 'done', finish, usage };
+    } finally {
+        if (!finished) void reader.cancel().catch(() => {});
+        reader.releaseLock();
     }
-    const held = thoughts?.flush();
-    if (held?.reasoning) yield { type: 'reasoning', text: held.reasoning };
-    if (held?.text) yield { type: 'text', text: held.text };
-    yield { type: 'done', finish, usage };
 }
 
 /** A whole reply's Gemini thought summary, split off from its text. */
@@ -337,9 +432,9 @@ export async function sendChat(conn: Connection, key: string | undefined, body: 
     const { stream_options: _drop, ...rest } = body;
     const res = await postChat(conn, key, { ...rest, stream: false }, signal, names, hooks);
     if (!res.ok) {
-        throw new Error(`接口返回 ${res.status}：${await errorText(res)}`);
+        throw Object.assign(new Error(`接口返回 ${res.status}：${await errorText(res)}`), { status: res.status });
     }
-    const json = await res.json() as Record<string, any>;
+    const json = await parseJsonResponse(res);
     if (json.error) throw new Error(json.error.message ?? JSON.stringify(json.error));
     const message = json.choices?.[0]?.message ?? {};
     const split = splitThoughts(conn, String(message.content ?? json.choices?.[0]?.text ?? ''));

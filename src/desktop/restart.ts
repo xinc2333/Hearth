@@ -59,6 +59,7 @@ export class AutoRestart {
     }
 
     stop() {
+        this.done = true;
         if (this.timer) clearInterval(this.timer);
         this.timer = null;
     }
@@ -68,14 +69,14 @@ export class AutoRestart {
         if (this.checking || this.done) return false;
         this.checking = true;
         try {
-            if (!await this.ask()) return false;
+            if (!await this.ask() || this.done) return false;
             this.hooks.announce(true);
             await wait(this.noticeMs);
-            if (!await this.ask()) {
+            if (this.done) return false;
+            if (!await this.ask() || this.done) {
                 this.hooks.announce(false);
                 return false;
             }
-            this.done = true;
             this.stop();
             this.hooks.restart();
             return true;

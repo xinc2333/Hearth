@@ -8,7 +8,13 @@ import { newQuickJSWASMModuleFromVariant, shouldInterruptAfterDeadline, type Qui
 let modulePromise: Promise<QuickJSWASMModule> | null = null;
 
 function quickjs(): Promise<QuickJSWASMModule> {
-    return modulePromise ??= newQuickJSWASMModuleFromVariant(variant);
+    if (!modulePromise) {
+        modulePromise = newQuickJSWASMModuleFromVariant(variant).catch(err => {
+            modulePromise = null;
+            throw err;
+        });
+    }
+    return modulePromise;
 }
 
 export type HostCall = (name: string, args: unknown[]) => unknown;
@@ -36,17 +42,27 @@ export async function runSandboxed(code: string, host: HostCall, timeoutMs = 200
             result.error.dispose();
             throw new Error(typeof err === 'string' ? err : err?.message ?? '模板执行出错');
         }
-        const settledPromise = vm.resolvePromise(result.value);
-        result.value.dispose();
-        runtime.executePendingJobs();
-        const settled = await settledPromise;
-        if (settled.error) {
-            const err = vm.dump(settled.error) as { message?: string } | string;
-            settled.error.dispose();
+        const jobs = runtime.executePendingJobs();
+        if (jobs.error) {
+            const err = vm.dump(jobs.error) as { message?: string } | string;
+            jobs.error.dispose();
+            result.value.dispose();
             throw new Error(typeof err === 'string' ? err : err?.message ?? '模板执行出错');
         }
-        const value = vm.dump(settled.value);
-        settled.value.dispose();
+        const ps = vm.getPromiseState(result.value);
+        if (ps.type === 'pending') {
+            result.value.dispose();
+            throw new Error('模板包含未完成的异步等待，已中止');
+        }
+        if (ps.type === 'rejected') {
+            const err = vm.dump(ps.error) as { message?: string } | string;
+            ps.error.dispose();
+            result.value.dispose();
+            throw new Error(typeof err === 'string' ? err : err?.message ?? '模板执行出错');
+        }
+        const value = vm.dump(ps.value);
+        if (!ps.notAPromise && ps.value !== result.value) ps.value.dispose();
+        result.value.dispose();
         return value;
     } finally {
         vm.dispose();

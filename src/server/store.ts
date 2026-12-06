@@ -2,7 +2,7 @@
 // applied atomically, written to disk, appended to the journal and broadcast to listeners.
 
 import { EventEmitter } from 'node:events';
-import { promises as fs, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { promises as fs, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { applyOps, type Author, type ChangeSet, type Op } from '../core/ops.ts';
@@ -24,19 +24,38 @@ export interface ChangeEvent {
     removed?: boolean;
 }
 
+let tmpSeq = 0;
+
 async function writeAtomic(file: string, data: string | Uint8Array) {
-    const tmp = `${file}.${process.pid}.tmp`;
+    const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
     await fs.writeFile(tmp, data);
     // On Windows, antivirus or indexing can briefly lock the target; retry a few times.
-    for (let attempt = 0; ; attempt++) {
-        try {
-            await fs.rename(tmp, file);
-            return;
-        } catch (error) {
-            const code = (error as NodeJS.ErrnoException).code;
-            if (attempt >= 5 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error;
-            await new Promise(r => setTimeout(r, 50 * (attempt + 1)));
+    try {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                await fs.rename(tmp, file);
+                return;
+            } catch (error) {
+                const code = (error as NodeJS.ErrnoException).code;
+                if (attempt >= 5 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error;
+                await new Promise(r => setTimeout(r, 50 * (attempt + 1)));
+            }
         }
+    } catch (error) {
+        await fs.rm(tmp, { force: true }).catch(() => {});
+        throw error;
+    }
+}
+
+function readJsonOrBackup<T>(file: string, label: string, fallback: T): T {
+    if (!existsSync(file)) return fallback;
+    try {
+        return JSON.parse(readFileSync(file, 'utf8')) as T;
+    } catch (error) {
+        const backup = `${file}.corrupt.${Date.now()}.bak`;
+        try { copyFileSync(file, backup); } catch { /* ignore */ }
+        console.warn(`[store] ${label} 已损坏，已备份到 ${path.basename(backup)} 并使用默认值：`, (error as Error).message);
+        return fallback;
     }
 }
 
@@ -73,18 +92,29 @@ export class Store extends EventEmitter {
             this.resources.set(kind, map);
         }
         const settingsFile = path.join(this.dir, 'settings.json');
-        if (existsSync(settingsFile)) {
-            const saved = JSON.parse(readFileSync(settingsFile, 'utf8'));
-            this.settings = { ...structuredClone(DEFAULT_SETTINGS), ...saved, lore: { ...DEFAULT_SETTINGS.lore, ...saved.lore } };
+        const saved = readJsonOrBackup<Partial<Settings> | null>(settingsFile, 'settings.json', null);
+        if (saved && typeof saved === 'object') {
+            this.settings = { ...structuredClone(DEFAULT_SETTINGS), ...saved, lore: { ...DEFAULT_SETTINGS.lore, ...(saved.lore ?? {}) } };
         }
         const secretsFile = path.join(this.dir, 'secrets.json');
-        if (existsSync(secretsFile)) {
-            this.secrets = JSON.parse(readFileSync(secretsFile, 'utf8'));
+        const secrets = readJsonOrBackup<Record<string, string> | null>(secretsFile, 'secrets.json', null);
+        if (secrets && typeof secrets === 'object' && !Array.isArray(secrets)) {
+            this.secrets = secrets;
         }
         const journalFile = path.join(this.dir, 'journal.jsonl');
         if (existsSync(journalFile)) {
             const lines = readFileSync(journalFile, 'utf8').split('\n').filter(Boolean).slice(-2000);
-            this.journal = lines.map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+            const entries: ChangeSet[] = [];
+            const reverted = new Set<string>();
+            for (const l of lines) {
+                try {
+                    const row = JSON.parse(l) as ChangeSet & { revertOf?: string };
+                    if (row?.revertOf) reverted.add(row.revertOf);
+                    else if (row?.id) entries.push(row);
+                } catch { /* skip malformed line */ }
+            }
+            for (const c of entries) if (reverted.has(c.id)) c.status = 'reverted';
+            this.journal = entries;
         }
     }
 
@@ -108,16 +138,20 @@ export class Store extends EventEmitter {
         return res;
     }
 
-    private async persist(res: AnyResource) {
-        const file = this.file(res.kind, res.id);
-        const data = JSON.stringify(res, null, 1);
-        const write = (this.writes.get(file) ?? Promise.resolve()).catch(() => {}).then(() => writeAtomic(file, data));
+    private async enqueueWrite(file: string, task: () => Promise<void>) {
+        const write = (this.writes.get(file) ?? Promise.resolve()).catch(() => {}).then(task);
         this.writes.set(file, write);
         try {
             await write;
         } finally {
             if (this.writes.get(file) === write) this.writes.delete(file);
         }
+    }
+
+    private async persist(res: AnyResource) {
+        const file = this.file(res.kind, res.id);
+        const data = JSON.stringify(res, null, 1);
+        await this.enqueueWrite(file, () => writeAtomic(file, data));
     }
 
     /** Debounced save for high-frequency updates (streaming). */
@@ -127,17 +161,25 @@ export class Store extends EventEmitter {
         this.pendingSaves.set(key, setTimeout(() => {
             this.pendingSaves.delete(key);
             const current = this.get(res.kind, res.id);
-            if (current) void this.persist(current);
+            if (current) void this.persist(current).catch(error => console.error(`[store] 保存 ${key} 失败：`, error));
         }, delay));
     }
 
-    /** Writes every pending debounced save (before exiting). */
+    /** Schedules a debounced flush of a resource that changed in memory (e.g. during streaming). */
+    markDirty(kind: ResourceKind, id: string, delay = 1500) {
+        const current = this.get(kind, id);
+        if (current) this.schedule(current, delay);
+    }
+
+    /** Writes every pending debounced save and waits for all in-flight writes (before exiting). */
     async flushAll() {
         const keys = [...this.pendingSaves.keys()];
         for (const key of keys) {
-            const [kind, id] = key.split(':') as [ResourceKind, string];
-            await this.flush(kind, id);
+            const sep = key.indexOf(':');
+            if (sep < 0) continue;
+            await this.flush(key.slice(0, sep) as ResourceKind, key.slice(sep + 1));
         }
+        await Promise.allSettled([...this.writes.values()]);
     }
 
     async flush(kind: ResourceKind, id: string) {
@@ -161,8 +203,12 @@ export class Store extends EventEmitter {
 
     async remove(kind: ResourceKind, id: string) {
         const res = this.require(kind, id);
+        const key = `${kind}:${id}`;
+        clearTimeout(this.pendingSaves.get(key));
+        this.pendingSaves.delete(key);
         this.resources.get(kind)?.delete(id);
-        await fs.rm(this.file(kind, id), { force: true });
+        const file = this.file(kind, id);
+        await this.enqueueWrite(file, () => fs.rm(file, { force: true }));
         await this.record({
             id: newId('cs'), target: { kind, id }, ops: [], author: 'user',
             reason: `删除「${res.name}」`, createdAt: Date.now(), status: 'applied',
@@ -208,6 +254,9 @@ export class Store extends EventEmitter {
         if (!change?.inverse?.length) {
             throw Object.assign(new Error('这条修改无法撤销'), { status: 400 });
         }
+        if (change.status === 'reverted') {
+            throw Object.assign(new Error('这条修改已经撤销过了'), { status: 409 });
+        }
         const result = await this.apply({
             target: change.target as { kind: ResourceKind; id: string },
             ops: change.inverse,
@@ -215,23 +264,29 @@ export class Store extends EventEmitter {
             reason: `撤销：${change.reason ?? change.id}`,
         });
         change.status = 'reverted';
+        const jFile = path.join(this.dir, 'journal.jsonl');
+        await this.enqueueWrite(jFile, () => fs.appendFile(jFile, JSON.stringify({ revertOf: change.id, at: Date.now() }) + '\n'));
         return result;
     }
 
     history(target?: { kind: string; id: string }, limit = 100): ChangeSet[] {
+        const n = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 2000) : 100;
         const items = target ? this.journal.filter(c => c.target.kind === target.kind && c.target.id === target.id) : this.journal;
-        return items.slice(-limit).reverse();
+        return items.slice(-n).reverse();
     }
 
     private async record(change: ChangeSet) {
         this.journal.push(change);
         if (this.journal.length > 4000) this.journal.splice(0, 2000);
-        await fs.appendFile(path.join(this.dir, 'journal.jsonl'), JSON.stringify(change) + '\n');
+        const jFile = path.join(this.dir, 'journal.jsonl');
+        await this.enqueueWrite(jFile, () => fs.appendFile(jFile, JSON.stringify(change) + '\n'));
     }
 
     async saveSettings(patch: Partial<Settings>) {
         this.settings = { ...this.settings, ...patch, lore: { ...this.settings.lore, ...(patch.lore ?? {}) } };
-        await writeAtomic(path.join(this.dir, 'settings.json'), JSON.stringify(this.settings, null, 1));
+        const file = path.join(this.dir, 'settings.json');
+        const data = JSON.stringify(this.settings, null, 1);
+        await this.enqueueWrite(file, () => writeAtomic(file, data));
         this.emit('settings', this.settings);
     }
 
@@ -242,13 +297,20 @@ export class Store extends EventEmitter {
     async setSecret(key: string, value: string | null) {
         if (value) this.secrets[key] = value;
         else delete this.secrets[key];
-        await writeAtomic(path.join(this.dir, 'secrets.json'), JSON.stringify(this.secrets, null, 1));
+        const file = path.join(this.dir, 'secrets.json');
+        const data = JSON.stringify(this.secrets, null, 1);
+        await this.enqueueWrite(file, () => writeAtomic(file, data));
     }
 
     async saveBinary(sub: 'avatars' | 'imports', name: string, data: Uint8Array): Promise<string> {
-        const file = path.join(this.dir, sub, name);
-        await writeAtomic(file, data);
+        const file = path.join(this.dir, sub, path.basename(name));
+        await this.enqueueWrite(file, () => writeAtomic(file, data));
         return file;
+    }
+
+    async removeBinary(sub: 'avatars' | 'imports', name: string): Promise<void> {
+        const file = this.binaryPath(sub, name);
+        await this.enqueueWrite(file, () => fs.rm(file, { force: true }));
     }
 
     binaryPath(sub: 'avatars' | 'imports', name: string): string {

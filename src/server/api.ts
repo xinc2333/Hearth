@@ -31,7 +31,7 @@ function summary(store: Store, res: AnyResource) {
         case 'chat': {
             const texts = res.messages.filter(m => m.mode !== 'edit').map(m => m.swipes[m.activeSwipe]?.content ?? '');
             const last = [...texts].reverse().find(t => t.trim()) ?? '';
-            const preview = last.replace(/<(think|thinking|think_nya)[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+            const preview = last.replace(/<(think|thinking|thought|think_nya)~?>[\s\S]*?<\/\1~?>/gi, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
             return { ...base, characterId: res.characterId, messages: res.messages.length, preview, branch: res.branch };
         }
         case 'lorebook':
@@ -64,12 +64,18 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
 
     router.delete('/api/resources/:kind/:id', async req => {
         const kind = kindParam(req.params.kind);
-        if (kind === 'character') {
+        let avatar: string | undefined;
+        if (kind === 'chat') {
+            runtime.disposeChat(req.params.id);
+        } else if (kind === 'character') {
+            avatar = store.get<Character>('character', req.params.id)?.avatar;
             for (const chat of store.list<Chat>('chat').filter(c => c.characterId === req.params.id)) {
+                runtime.disposeChat(chat.id);
                 await store.remove('chat', chat.id);
             }
         }
         await store.remove(kind, req.params.id);
+        if (avatar) await store.removeBinary('avatars', avatar).catch(() => {});
         if (kind === 'preset' && store.settings.presetId === req.params.id) {
             const next = store.list<Preset>('preset').sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? await store.create(defaultPreset(), 'system');
             await store.saveSettings({ presetId: next.id });
@@ -111,15 +117,15 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
     router.post('/api/import', async req => {
         const filename = path.basename(req.query.get('filename') || 'import');
         const bytes = new Uint8Array(await req.body());
-        const stamp = `${Date.now()}_${filename.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')}`;
-        await store.saveBinary('imports', stamp, bytes);
         const created: { kind: ResourceKind; id: string; name: string }[] = [];
         const ext = path.extname(filename).toLowerCase();
         if (ext === '.charx') {
             throw Object.assign(new Error('暂不支持 .charx，请先在酒馆里导出为 PNG 或 JSON'), { status: 400 });
         }
+        const backup = () => store.saveBinary('imports', `${Date.now()}_${filename.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')}`, bytes);
         if (isPng(bytes)) {
             const { character, lorebook } = importCardFile(bytes, filename);
+            await backup();
             character.avatar = `${character.id}.png`;
             await store.saveBinary('avatars', character.avatar, bytes);
             if (lorebook) created.push(await store.create(lorebook));
@@ -137,12 +143,17 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
             const base = path.basename(filename, ext);
             if (looksLikeCard(json)) {
                 const { character, lorebook } = importCardFile(bytes, filename);
+                await backup();
                 if (lorebook) created.push(await store.create(lorebook));
                 created.push(await store.create(character));
             } else if ('entries' in json && !('prompts' in json)) {
-                created.push(await store.create(importStLorebook(json, base, filename)));
+                const book = importStLorebook(json, base, filename);
+                await backup();
+                created.push(await store.create(book));
             } else if (looksLikePreset(json)) {
-                created.push(await store.create(importStPreset(json, base, filename)));
+                const preset = importStPreset(json, base, filename);
+                await backup();
+                created.push(await store.create(preset));
             } else {
                 throw Object.assign(new Error('没认出这是角色卡、世界书还是预设'), { status: 400 });
             }
@@ -175,6 +186,7 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
             controls: runtime.controls(chat),
             editTasks: plugins.editTasks.map(t => ({ id: t.id, label: t.label, hint: t.hint ?? '', request: t.request })),
             busy: runtime.isBusy(chat.id) ?? null,
+            following: runtime.following(chat.id),
         };
     });
 
@@ -194,7 +206,7 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
         const character = store.require<Character>('character', chat.characterId);
         const run = plugins.action(req.params.plugin, req.params.action);
         if (!run) throw Object.assign(new Error('没有这个操作，或者插件没有开启'), { status: 404 });
-        const out = await run({ chat, character, preset: runtime.preset(chat), payload: payload ?? {} });
+        const out = await runtime.trackActivity(() => Promise.resolve(run({ chat, character, preset: runtime.preset(chat), payload: payload ?? {} })));
         const next = out?.ops?.length ? (await store.apply({ target: { kind: 'chat', id: chat.id }, ops: out.ops, author: `plugin:${req.params.plugin}`, journal: false })).resource as Chat : chat;
         return { chat: next };
     });
@@ -203,16 +215,27 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
         const body = await req.json<{ type?: string; text?: string; injections?: unknown[]; answers?: unknown[] }>();
         const type = (['normal', 'swipe', 'regenerate', 'continue'].includes(body.type ?? '') ? body.type : 'normal') as 'normal';
         const stream: { send: ((data: unknown) => void) | null } = { send: null };
+        const disconnect = new AbortController();
+        const onClose = () => disconnect.abort();
+        res.on('close', onClose);
         const window = {
             injections: Array.isArray(body.injections) ? body.injections as never[] : undefined,
             answers: Array.isArray(body.answers) ? body.answers.map(String) : undefined,
+            disconnect: disconnect.signal,
         };
-        await runtime.generate(req.params.id, { type, text: body.text, ...window }, event => {
-            // Open the stream lazily so validation errors still return as JSON.
-            stream.send ??= startSse(res);
-            stream.send(event);
-        });
-        if (stream.send) res.end();
+        try {
+            await runtime.generate(req.params.id, { type, text: body.text, ...window }, event => {
+                // Open the stream lazily so validation errors still return as JSON.
+                stream.send ??= startSse(res);
+                stream.send(event);
+            });
+        } catch (error) {
+            if (!stream.send) throw error;
+            stream.send({ type: 'error', error: (error as Error).message || '生成出错' });
+        } finally {
+            res.off('close', onClose);
+            if (stream.send && !res.writableEnded) res.end();
+        }
     });
 
     router.post('/api/chats/:id/preview', async req => {
@@ -230,9 +253,16 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
     });
 
     // A card interface's own request to the model (酒馆助手 generate / generateRaw).
-    router.post('/api/chats/:id/card-generate', async req => {
+    router.post('/api/chats/:id/card-generate', async (req, res) => {
         const body = await req.json<{ raw?: boolean; config?: Record<string, unknown> }>();
-        return { text: await runtime.cardGenerate(req.params.id, body.raw === true, body.config ?? {}) };
+        const ac = new AbortController();
+        const onClose = () => ac.abort();
+        res.on('close', onClose);
+        try {
+            return { text: await runtime.cardGenerate(req.params.id, body.raw === true, body.config ?? {}, ac.signal) };
+        } finally {
+            res.off('close', onClose);
+        }
     });
 
     // Plugins --------------------------------------------------------------------------------
@@ -295,10 +325,12 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
 
     router.post('/api/connections', async req => {
         const body = await req.json<{ connection: Partial<Connection>; key?: string | null; activate?: boolean }>();
-        const list = [...store.settings.connections];
         // What Hearth learns about the endpoint is not the page's to set.
         const { sendNames: _names, models: _models, modelsAt: _at, hasKey: _key, ...incoming } = body.connection;
         const id = incoming.id || newId('conn');
+        if (body.key !== undefined) await store.setSecret(`conn:${id}`, body.key);
+        // Read after awaiting setSecret so concurrent cacheModels/onNamesRejected writes are not clobbered.
+        const list = [...store.settings.connections];
         const existing = list.find(c => c.id === id);
         const baseUrl = (incoming.baseUrl ?? existing?.baseUrl ?? '').trim();
         const next: Connection = {
@@ -319,14 +351,13 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
         }
         if (existing) list[list.indexOf(existing)] = next;
         else list.push(next);
-        if (body.key !== undefined) await store.setSecret(`conn:${id}`, body.key);
         await store.saveSettings({ connections: list, ...(body.activate || !store.settings.connectionId ? { connectionId: id } : {}) });
         return publicSettings(store);
     });
 
     router.delete('/api/connections/:id', async req => {
-        const list = store.settings.connections.filter(c => c.id !== req.params.id);
         await store.setSecret(`conn:${req.params.id}`, null);
+        const list = store.settings.connections.filter(c => c.id !== req.params.id);
         await store.saveSettings({ connections: list, connectionId: store.settings.connectionId === req.params.id ? list[0]?.id : store.settings.connectionId });
         return publicSettings(store);
     });
@@ -358,13 +389,16 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
         return { models };
     });
 
-    router.post('/api/connections/:id/test', async req => {
+    router.post('/api/connections/:id/test', async (req, res) => {
         const conn = store.settings.connections.find(c => c.id === req.params.id);
         if (!conn) throw Object.assign(new Error('找不到这个连接'), { status: 404 });
         const preset = runtime.preset();
         const started = Date.now();
         let text = '';
+        let reasoning = '';
         const controller = new AbortController();
+        const onClose = () => controller.abort();
+        res.on('close', onClose);
         const timer = setTimeout(() => controller.abort(), 60000);
         try {
             for await (const ev of streamChat(conn, store.getSecret(`conn:${conn.id}`), {
@@ -373,10 +407,12 @@ export function registerApi(router: Router, store: Store, runtime: Runtime, plug
                 names: { user: 'User', char: 'Assistant' },
             }, controller.signal)) {
                 if (ev.type === 'text') text += ev.text;
+                else if (ev.type === 'reasoning') reasoning += ev.text;
             }
         } finally {
+            res.off('close', onClose);
             clearTimeout(timer);
         }
-        return { ok: true, text, ms: Date.now() - started };
+        return { ok: true, text: text.trim() || (reasoning.trim() ? '（模型已响应思考内容）' : ''), ms: Date.now() - started };
     });
 }

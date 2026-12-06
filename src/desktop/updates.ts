@@ -45,7 +45,7 @@ export class AppUpdates implements DesktopShell {
     /** Whether restarting now would interrupt nobody (see restart.ts). Unset: wait until Hearth quits. */
     canRestart: (() => Promise<boolean>) | null = null;
     /** Called right before Hearth quits to install the update. */
-    beforeInstall: (() => void) | null = null;
+    beforeInstall: (() => void | Promise<void>) | null = null;
     private autoRestart: AutoRestart | null = null;
 
     updateStatus(): AppUpdateStatus {
@@ -99,7 +99,7 @@ export class AppUpdates implements DesktopShell {
         });
         updater.on('error', error => {
             this.log.warn('检查更新失败：', error);
-            if (this.status.state !== 'ready' && this.status.state !== 'installing') this.set({ state: 'error', error: friendly(error), checkedAt: Date.now() });
+            if (this.status.state !== 'ready') this.set({ state: 'error', error: friendly(error), checkedAt: Date.now() });
         });
         setTimeout(() => this.checkForUpdates(), FIRST_CHECK_MS).unref();
         setInterval(() => this.checkForUpdates(), EVERY_MS).unref();
@@ -138,12 +138,19 @@ export class AppUpdates implements DesktopShell {
         if (this.status.state !== 'ready' && this.status.state !== 'installing') return;
         this.autoRestart?.stop();
         this.set({ ...this.status, state: 'installing' });
-        try {
-            this.beforeInstall?.();
-        } catch (error) {
-            this.log.warn('记录窗口状态失败：', error);
-        }
-        // Silent install, then start the new version.
-        setImmediate(() => electronUpdater.autoUpdater.quitAndInstall(true, true));
+        void Promise.resolve()
+            .then(() => this.beforeInstall?.())
+            .catch(error => this.log.warn('更新重启前准备失败：', error))
+            .finally(() => {
+                // Silent install, then start the new version.
+                setImmediate(() => {
+                    try {
+                        electronUpdater.autoUpdater.quitAndInstall(true, true);
+                    } catch (error) {
+                        this.log.warn('启动安装程序失败：', error);
+                        this.set({ state: 'error', error: friendly(error), checkedAt: Date.now() });
+                    }
+                });
+            });
     }
 }

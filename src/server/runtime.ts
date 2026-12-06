@@ -18,7 +18,7 @@ import type { Store } from './store.ts';
 
 export type GenerateEvent =
     | { type: 'job'; jobId: string; messageId: string; swipeId: string; prefix: string }
-    | { type: 'prompt'; parts: AssembleResult['parts']; warnings: string[]; tokens: AssembleResult['tokens']; lore: AssembleResult['lore']['activated']; tools: string[]; sent?: AssembleResult['parts']; stages?: PromptStage[] }
+    | { type: 'prompt'; model?: string; parts: AssembleResult['parts']; warnings: string[]; tokens: AssembleResult['tokens']; lore: AssembleResult['lore']['activated']; tools: string[]; sent?: AssembleResult['parts']; stages?: PromptStage[] }
     | { type: 'progress'; plugin: string; data: unknown }
     | { type: 'text'; text: string }
     | { type: 'reasoning'; text: string }
@@ -68,17 +68,28 @@ interface Job {
     asks: Map<string, (value: unknown) => void>;
 }
 
+interface FollowUp {
+    promise: Promise<void>;
+    controller: AbortController;
+}
+
 /** What the window adds to a generation: a card interface's injected prompts, the questions it answers. */
 export interface WindowParts {
     injections?: Injection[];
     /** Kinds of askWindow questions the window answers during this generation. */
     answers?: string[];
+    /** Fires when the client SSE connection drops (resolves pending askWindow calls without stopping generation). */
+    disconnect?: AbortSignal;
 }
 
 /** How long a generation waits for the window to answer. */
 const ASK_TIMEOUT = 60_000;
+/** How long a background follow-up (e.g. settlement) may run before timing out. */
+const FOLLOWUP_TIMEOUT = 180_000;
 /** A card interface's own requests kept per chat for the prompt trace. */
 const CARD_STAGES = 10;
+/** Maximum number of chats whose last prompt snapshot is retained in memory. */
+const MAX_PROMPTS = 50;
 
 export interface PromptSnapshot {
     at: number;
@@ -128,11 +139,45 @@ export class Runtime {
     /** A card interface's own requests since the chat's last reply, shown with its prompt trace. */
     private cardStages = new Map<string, PromptStage[]>();
     /** Background work after a reply, per chat; the chat's next reply waits for it. */
-    private followUps = new Map<string, Promise<void>>();
+    private followUps = new Map<string, FollowUp>();
+    /** In-flight non-generation requests (cardGenerate, plugin actions) that auto-restart should wait for. */
+    private activities = 0;
 
     constructor(store: Store, plugins: PluginHost) {
         this.store = store;
         this.plugins = plugins;
+    }
+
+    /** Tracks an independent async operation (e.g. manual re-settlement) so auto-restart waits for it. */
+    async trackActivity<T>(fn: () => Promise<T>): Promise<T> {
+        this.activities++;
+        try { return await fn(); } finally { this.activities--; }
+    }
+
+    private rememberPrompt(chatId: string, snapshot: PromptSnapshot) {
+        this.lastPrompts.delete(chatId);
+        this.lastPrompts.set(chatId, snapshot);
+        if (this.lastPrompts.size > MAX_PROMPTS) {
+            const oldest = this.lastPrompts.keys().next().value;
+            if (oldest !== undefined) this.lastPrompts.delete(oldest);
+        }
+    }
+
+    /** Aborts any active work and frees cached trace snapshots when a chat is deleted. */
+    disposeChat(chatId: string) {
+        for (const job of this.jobs.values()) {
+            if (job.chatId === chatId) job.controller.abort();
+        }
+        const follow = this.followUps.get(chatId);
+        if (follow) follow.controller.abort();
+        this.lastPrompts.delete(chatId);
+        this.cardStages.delete(chatId);
+    }
+
+    /** Aborts every running generation and background follow-up (used when quitting immediately). */
+    abortAll() {
+        for (const job of this.jobs.values()) job.controller.abort();
+        for (const follow of this.followUps.values()) follow.controller.abort();
     }
 
     // ------------------------------------------------------------------------------------------
@@ -162,11 +207,11 @@ export class Runtime {
         return {
             onNamesRejected: () => {
                 const list = this.store.settings.connections;
-                const known = !list.some(c => c.id === conn.id && c.sendNames !== false);
+                const target = list.find(c => c.id === conn.id && c.baseUrl === conn.baseUrl);
                 // The rest of this turn's requests skip the failing attempt too.
                 conn.sendNames = false;
-                if (known) return;
-                void this.store.saveSettings({ connections: list.map(c => (c.id === conn.id ? { ...c, sendNames: false } : c)) })
+                if (!target || target.sendNames === false) return;
+                void this.store.saveSettings({ connections: list.map(c => (c.id === conn.id && c.baseUrl === conn.baseUrl ? { ...c, sendNames: false } : c)) })
                     .catch(error => console.error('保存连接设置失败：', error));
             },
         };
@@ -259,7 +304,8 @@ export class Runtime {
     async send(body: Record<string, unknown>, signal?: AbortSignal): Promise<SendResult> {
         const link = this.connection();
         if (!link) throw new Error('还没有配置模型连接');
-        return sendChat(link.conn, link.key, { model: link.conn.model, ...body }, signal ?? AbortSignal.timeout(300_000), undefined, this.providerHooks(link.conn));
+        // Always honour the currently active connection's model (not a stale model from an earlier cached body).
+        return sendChat(link.conn, link.key, { ...body, model: link.conn.model }, signal ?? AbortSignal.timeout(300_000), undefined, this.providerHooks(link.conn));
     }
 
     private async runAssemble(chat: Chat, input: AssembleInput): Promise<AssembleResult> {
@@ -351,7 +397,8 @@ export class Runtime {
      * prompt is assembled as for a reply, with the card's input and injections. Nothing is saved to
      * the chat; the request shows in the prompt trace.
      */
-    async cardGenerate(chatId: string, raw: boolean, config: Record<string, any>): Promise<string> {
+    async cardGenerate(chatId: string, raw: boolean, config: Record<string, any>, signal?: AbortSignal): Promise<string> {
+        return this.trackActivity(async () => {
         const link = this.connection();
         if (!link || !link.conn.baseUrl || !link.conn.model) throw Object.assign(new Error('还没有配置模型连接'), { status: 400 });
         const chat = this.store.require<Chat>('chat', chatId);
@@ -368,7 +415,9 @@ export class Runtime {
         let messages: { role: Role; content: string }[];
         if (raw) {
             const order = Array.isArray(config.ordered_prompts) && config.ordered_prompts.length ? config.ordered_prompts : DEFAULT_RAW_ORDER;
-            const history = Number.isFinite(Number(config.max_chat_history)) ? Math.max(0, Number(config.max_chat_history)) : Infinity;
+            const rawHist = config.max_chat_history;
+            const hasHist = rawHist !== null && rawHist !== undefined && rawHist !== '' && typeof rawHist !== 'boolean' && Number.isFinite(Number(rawHist));
+            const history = hasHist ? Math.max(0, Number(rawHist)) : Infinity;
             messages = [];
             for (const item of order) {
                 if (item && typeof item === 'object') {
@@ -402,8 +451,11 @@ export class Runtime {
         const stages = this.cardStages.get(chatId) ?? [];
         stages.push({ label: raw ? '角色卡界面的请求（自定义提示词）' : '角色卡界面的请求（按预设组装）', parts: sentParts(body.messages), tools: [] });
         this.cardStages.set(chatId, stages.slice(-CARD_STAGES));
-        const result = await sendChat(link.conn, link.key, body, AbortSignal.timeout(300_000), { user: input.userName, char: character.name }, this.providerHooks(link.conn));
+        const timeout = AbortSignal.timeout(300_000);
+        const reqSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        const result = await sendChat(link.conn, link.key, body, reqSignal, { user: input.userName, char: character.name }, this.providerHooks(link.conn));
         return result.text;
+        });
     }
 
     /** Non-streaming helper completion for plugins. */
@@ -417,15 +469,10 @@ export class Runtime {
             context: { ...base.context, maxTokens: req.maxTokens ?? 1500, stream: true },
         };
         let text = '';
-        const controller = new AbortController();
-        req.signal?.addEventListener('abort', () => controller.abort());
-        const timer = setTimeout(() => controller.abort(), 120000);
-        try {
-            for await (const ev of streamChat(link.conn, link.key, { messages: req.messages, preset, names: { user: 'User', char: 'Assistant' } }, controller.signal, undefined, this.providerHooks(link.conn))) {
-                if (ev.type === 'text') text += ev.text;
-            }
-        } finally {
-            clearTimeout(timer);
+        const timeout = AbortSignal.timeout(120_000);
+        const signal = req.signal ? AbortSignal.any([req.signal, timeout]) : timeout;
+        for await (const ev of streamChat(link.conn, link.key, { messages: req.messages, preset, names: { user: 'User', char: 'Assistant' } }, signal, undefined, this.providerHooks(link.conn))) {
+            if (ev.type === 'text') text += ev.text;
         }
         return text;
     }
@@ -462,8 +509,8 @@ export class Runtime {
      * not affect the other. Cards and lorebooks stay shared.
      */
     async branchChat(chatId: string, messageId: string, swipeId: string): Promise<Chat> {
-        if (this.isBusy(chatId)) {
-            throw Object.assign(new Error('请等当前回复生成结束后再创建分支'), { status: 409 });
+        if (this.isBusy(chatId) || this.following(chatId)) {
+            throw Object.assign(new Error('请等当前回复和结算结束后再创建分支'), { status: 409 });
         }
         const source = this.store.require<Chat>('chat', chatId);
         const index = source.messages.findIndex(m => m.id === messageId && m.role === 'assistant');
@@ -536,11 +583,11 @@ export class Runtime {
         return Boolean(job);
     }
 
-    /** Resolves when no generation is running (or after `timeoutMs`). */
+    /** Resolves when no generation or background follow-up is running (or after `timeoutMs`). */
     async idle(timeoutMs: number): Promise<void> {
         const until = Date.now() + timeoutMs;
-        while (this.jobs.size && Date.now() < until) {
-            await new Promise(r => setTimeout(r, 300));
+        while ((this.jobs.size || this.followUps.size) && Date.now() < until) {
+            await new Promise(r => setTimeout(r, 200));
         }
     }
 
@@ -549,9 +596,9 @@ export class Runtime {
         return this.jobs.size;
     }
 
-    /** A reply is being generated, or the background work after one (e.g. 结算) is still running. */
+    /** A reply, background follow-up (e.g. 结算), card request or plugin action is running. */
     busy(): boolean {
-        return this.jobs.size > 0 || this.followUps.size > 0;
+        return this.jobs.size > 0 || this.followUps.size > 0 || this.activities > 0;
     }
 
     isBusy(chatId: string): string | undefined {
@@ -575,269 +622,377 @@ export class Runtime {
         if (mode === 'edit' && type === 'normal' && !req.text?.trim()) {
             throw Object.assign(new Error('编辑模式下，请写下想怎么改角色卡或世界书'), { status: 400 });
         }
-        // The last reply's background work (e.g. its settlement) finishes first: this turn builds on it.
-        const pending = this.followUps.get(chatId);
-        if (pending) {
-            emit({ type: 'progress', plugin: 'hearth', data: { phase: 'waiting' } });
-            await Promise.race([pending, new Promise(r => setTimeout(r, 180_000))]);
-            chat = this.store.require<Chat>('chat', chatId);
-        }
-
-        if (type === 'normal' && req.text?.trim()) {
-            const message = this.userMessage(chat, req.text, mode);
-            chat = (await this.store.apply({ target: { kind: 'chat', id: chat.id }, ops: [{ op: 'insert', path: ['messages'], value: message }], author: 'user', journal: false })).resource as Chat;
-        }
-
-        const last = chat.messages[chat.messages.length - 1];
-        const reuseLast = (type === 'swipe' || type === 'regenerate' || type === 'continue') && last?.role === 'assistant';
-        if ((type === 'swipe' || type === 'regenerate' || type === 'continue') && !reuseLast) {
+        if ((type === 'swipe' || type === 'regenerate' || type === 'continue') && tail?.role !== 'assistant') {
             throw Object.assign(new Error('最后一条不是角色的回复'), { status: 400 });
         }
-        const context = type === 'swipe' || type === 'regenerate' ? chat.messages.slice(0, -1) : chat.messages;
 
-        const input = this.buildInput(chat, type, context);
-        // A card interface's injected prompts (酒馆助手 injectPrompts), like an extension's prompts in 酒馆.
-        if (mode === 'story') for (const raw of req.injections ?? []) {
-            const injection = injectionFrom(raw);
-            if (injection) (input.injections ??= []).push(injection);
-        }
-        // 编辑 mode sends the card as a document instead of the role-play prompt.
-        const edit = mode === 'edit' ? this.editPrompt(chat, context) : null;
-        const result: Pick<AssembleResult, 'messages' | 'parts' | 'warnings' | 'tokens' | 'request'> & Partial<AssembleResult> = edit
-            ? { messages: edit.messages, parts: edit.parts, warnings: [], tokens: this.editTokens(edit) }
-            : await this.runAssemble(chat, input);
-        const snapshot: PromptSnapshot = {
-            at: Date.now(), type, model: link.conn.model,
-            parts: result.parts, warnings: [...result.warnings], tokens: result.tokens, lore: result.lore?.activated ?? [], tools: toolNames(result.request),
-        };
-        // The card interface's requests made for this turn (before it) belong to its trace.
-        const cardStages = this.cardStages.get(chat.id);
-        if (cardStages?.length) snapshot.stages = [...cardStages];
-        this.cardStages.delete(chat.id);
-        this.lastPrompts.set(chat.id, snapshot);
-
-        // Target swipe
-        const now = Date.now();
-        let messageId: string;
-        let swipeId: string;
-        let prefix = '';
-        const ops: Op[] = [];
-        if (type === 'normal' || !reuseLast) {
-            messageId = newId('m');
-            swipeId = newId('s');
-            ops.push({ op: 'insert', path: ['messages'], value: {
-                id: messageId, role: 'assistant', name: character.name,
-                swipes: [{ id: swipeId, content: '', createdAt: now, model: link.conn.model }],
-                activeSwipe: 0, hidden: false, createdAt: now,
-                ...(mode === 'story' ? {} : { mode }),
-            } satisfies ChatMessage });
-        } else if (type === 'swipe') {
-            messageId = last.id;
-            swipeId = newId('s');
-            ops.push({ op: 'insert', path: ['messages', `@${last.id}`, 'swipes'], value: { id: swipeId, content: '', createdAt: now, model: link.conn.model } satisfies Swipe });
-            ops.push({ op: 'set', path: ['messages', `@${last.id}`, 'activeSwipe'], value: last.swipes.length });
-        } else {
-            messageId = last.id;
-            const swipe = last.swipes[last.activeSwipe];
-            swipeId = swipe.id;
-            if (type === 'continue') {
-                prefix = swipe.content;
-            } else {
-                ops.push({ op: 'set', path: ['messages', `@${last.id}`, 'swipes', `@${swipe.id}`], value: { id: swipe.id, content: '', createdAt: now, model: link.conn.model } satisfies Swipe });
-            }
-        }
-        // Macro side effects ({{setvar}}) and world-info timers persist like in ST.
-        if (result.variables) ops.push({ op: 'set', path: ['variables'], value: result.variables.chat });
-        if (result.timedLore) ops.push({ op: 'set', path: ['runtime', 'timedLore'], value: result.timedLore });
-        chat = (await this.store.apply({ target: { kind: 'chat', id: chat.id }, ops, author: 'system', journal: false })).resource as Chat;
-        if (result.variables && JSON.stringify(result.variables.global) !== JSON.stringify(this.store.settings.globalVariables)) {
-            await this.store.saveSettings({ globalVariables: result.variables.global });
-        }
-
-        const sentReply = replyOptions(chat);
+        // Register the job synchronously before any await to prevent concurrent generate() races.
         const job: Job = { id: newId('job'), chatId: chat.id, controller: new AbortController(), asks: new Map() };
-        const answers = new Set(req.answers ?? []);
-        const askWindow = (kind: string, payload: unknown): Promise<unknown> => {
-            if (!answers.has(kind) || job.controller.signal.aborted) return Promise.resolve(null);
-            const askId = newId('ask');
-            return new Promise(resolve => {
-                const done = (value: unknown) => { clearTimeout(timer); job.asks.delete(askId); resolve(value ?? null); };
-                const timer = setTimeout(() => done(null), ASK_TIMEOUT);
-                job.controller.signal.addEventListener('abort', () => done(null), { once: true });
-                job.asks.set(askId, done);
-                emit({ type: 'ask', id: askId, kind, payload });
-            });
-        };
         this.jobs.set(job.id, job);
-        emit({ type: 'job', jobId: job.id, messageId, swipeId, prefix });
-        emit({ type: 'prompt', parts: result.parts, warnings: result.warnings, tokens: result.tokens, lore: snapshot.lore, tools: snapshot.tools });
-
-        const live = () => {
-            const current = this.store.require<Chat>('chat', chatId);
-            const message = current.messages.find(m => m.id === messageId) as ChatMessage;
-            return { current, message, swipe: message.swipes.find(s => s.id === swipeId) as Swipe };
+        const onDisconnect = () => {
+            for (const resolve of [...job.asks.values()]) resolve(null);
         };
+        req.disconnect?.addEventListener('abort', onDisconnect, { once: true });
 
-        let text = '';
-        let reasoning = '';
-        let finish: Swipe['finish'] = 'stop';
-        let error: string | undefined;
-        let usedTools = Boolean(result.request?.tools);
-        const run = async (extra?: Record<string, unknown>, plain = false) => {
-            const request = { messages: result.messages, preset: input.preset, names: { user: input.userName, char: character.name }, extra };
-            // Plugins see the final body (a preset's own request script rewrites it here). 编辑 requests are Hearth's own.
-            let body: Record<string, unknown> | undefined;
-            if (!edit && this.plugins.request.length) {
-                body = buildBody(link.conn, request, input.preset.context.stream);
-                const before = JSON.stringify(body);
-                const emitPrompt = () => emit({ type: 'prompt', parts: result.parts, warnings: snapshot.warnings, tokens: result.tokens, lore: snapshot.lore, tools: snapshot.tools, sent: snapshot.sent, stages: snapshot.stages });
-                for (const { plugin, fn } of this.plugins.requestHooks) {
-                    if (job.controller.signal.aborted) break;
-                    // Each hook sees the chat as the hooks before it left it.
-                    const ctx = {
-                        chat: this.store.require<Chat>('chat', chatId), character, preset: input.preset, type, messageId, swipeId, userName: input.userName,
-                        warn: (t: string) => { snapshot.warnings.push(t); },
-                        send: (b: Record<string, unknown>) => sendChat(link.conn, link.key, b, job.controller.signal, request.names, this.providerHooks(link.conn)),
-                        progress: (data: unknown) => emit({ type: 'progress', plugin, data }),
-                        trace: (label: string, b: Record<string, unknown>) => {
-                            snapshot.stages = [...(snapshot.stages ?? []), { label, parts: sentParts(b.messages), tools: toolNames(b) }];
-                            emitPrompt();
-                        },
-                        signal: job.controller.signal,
-                        askWindow,
+        let background: NonNullable<ReceiveResult['background']>[] = [];
+        let followMessageId = '';
+        let followTrace: ((label: string, b: Record<string, unknown>) => void) | null = null;
+        let followWork: Promise<void> | null = null;
+
+        try {
+            // The last reply's background work (e.g. its settlement) finishes first: this turn builds on it.
+            const pending = this.followUps.get(chatId);
+            if (pending) {
+                emit({ type: 'progress', plugin: 'hearth', data: { phase: 'waiting' } });
+                let timer: ReturnType<typeof setTimeout> | null = null;
+                let onAbort: (() => void) | null = null;
+                const aborted = new Promise<void>(resolve => {
+                    if (job.controller.signal.aborted) { resolve(); return; }
+                    onAbort = resolve;
+                    job.controller.signal.addEventListener('abort', onAbort, { once: true });
+                });
+                await Promise.race([
+                    pending.promise,
+                    aborted,
+                    new Promise<void>(resolve => {
+                        timer = setTimeout(() => { pending.controller.abort(); resolve(); }, FOLLOWUP_TIMEOUT);
+                    }),
+                ]).finally(() => {
+                    if (timer) clearTimeout(timer);
+                    if (onAbort) job.controller.signal.removeEventListener('abort', onAbort);
+                });
+                if (job.controller.signal.aborted || !this.store.get<Chat>('chat', chatId)) return;
+                chat = this.store.require<Chat>('chat', chatId);
+            }
+
+            if (type === 'normal' && req.text?.trim()) {
+                const message = this.userMessage(chat, req.text, mode);
+                chat = (await this.store.apply({ target: { kind: 'chat', id: chat.id }, ops: [{ op: 'insert', path: ['messages'], value: message }], author: 'user', journal: false })).resource as Chat;
+            }
+
+            const last = chat.messages[chat.messages.length - 1];
+            const reuseLast = (type === 'swipe' || type === 'regenerate' || type === 'continue') && last?.role === 'assistant';
+            if ((type === 'swipe' || type === 'regenerate' || type === 'continue') && !reuseLast) {
+                throw Object.assign(new Error('最后一条不是角色的回复'), { status: 400 });
+            }
+            const context = type === 'swipe' || type === 'regenerate' ? chat.messages.slice(0, -1) : chat.messages;
+
+            const input = this.buildInput(chat, type, context);
+            // A card interface's injected prompts (酒馆助手 injectPrompts), like an extension's prompts in 酒馆.
+            if (mode === 'story') for (const raw of req.injections ?? []) {
+                const injection = injectionFrom(raw);
+                if (injection) (input.injections ??= []).push(injection);
+            }
+            // 编辑 mode sends the card as a document instead of the role-play prompt.
+            const edit = mode === 'edit' ? this.editPrompt(chat, context) : null;
+            const result: Pick<AssembleResult, 'messages' | 'parts' | 'warnings' | 'tokens' | 'request'> & Partial<AssembleResult> = edit
+                ? { messages: edit.messages, parts: edit.parts, warnings: [], tokens: this.editTokens(edit) }
+                : await this.runAssemble(chat, input);
+            if (job.controller.signal.aborted || !this.store.get<Chat>('chat', chatId)) return;
+
+            const snapshot: PromptSnapshot = {
+                at: Date.now(), type, model: link.conn.model,
+                parts: result.parts, warnings: [...result.warnings], tokens: result.tokens, lore: result.lore?.activated ?? [], tools: toolNames(result.request),
+            };
+            // The card interface's requests made for this turn (before it) belong to its trace.
+            const cardStages = this.cardStages.get(chat.id);
+            if (cardStages?.length) snapshot.stages = [...cardStages];
+            this.cardStages.delete(chat.id);
+            this.rememberPrompt(chat.id, snapshot);
+
+            // Target swipe
+            const now = Date.now();
+            let messageId: string;
+            let swipeId: string;
+            let prefix = '';
+            const ops: Op[] = [];
+            if (type === 'normal' || !reuseLast) {
+                messageId = newId('m');
+                swipeId = newId('s');
+                ops.push({ op: 'insert', path: ['messages'], value: {
+                    id: messageId, role: 'assistant', name: character.name,
+                    swipes: [{ id: swipeId, content: '', createdAt: now, model: link.conn.model }],
+                    activeSwipe: 0, hidden: false, createdAt: now,
+                    ...(mode === 'story' ? {} : { mode }),
+                } satisfies ChatMessage });
+            } else if (type === 'swipe') {
+                messageId = last.id;
+                swipeId = newId('s');
+                ops.push({ op: 'insert', path: ['messages', `@${last.id}`, 'swipes'], value: { id: swipeId, content: '', createdAt: now, model: link.conn.model } satisfies Swipe });
+                ops.push({ op: 'set', path: ['messages', `@${last.id}`, 'activeSwipe'], value: last.swipes.length });
+            } else {
+                messageId = last.id;
+                const swipe = last.swipes[last.activeSwipe];
+                swipeId = swipe.id;
+                if (type === 'continue') {
+                    prefix = swipe.content;
+                } else {
+                    ops.push({ op: 'set', path: ['messages', `@${last.id}`, 'swipes', `@${swipe.id}`], value: { id: swipe.id, content: '', createdAt: now, model: link.conn.model } satisfies Swipe });
+                }
+            }
+            // Macro side effects ({{setvar}}) and world-info timers persist like in ST.
+            if (result.variables) ops.push({ op: 'set', path: ['variables'], value: result.variables.chat });
+            if (result.timedLore) ops.push({ op: 'set', path: ['runtime', 'timedLore'], value: result.timedLore });
+            chat = (await this.store.apply({ target: { kind: 'chat', id: chat.id }, ops, author: 'system', journal: false })).resource as Chat;
+            if (result.variables && JSON.stringify(result.variables.global) !== JSON.stringify(this.store.settings.globalVariables)) {
+                await this.store.saveSettings({ globalVariables: result.variables.global });
+            }
+
+            const sentReply = replyOptions(chat);
+            const answers = new Set(req.answers ?? []);
+            const askWindow = (kind: string, payload: unknown): Promise<unknown> => {
+                if (!answers.has(kind) || job.controller.signal.aborted || req.disconnect?.aborted) return Promise.resolve(null);
+                const askId = newId('ask');
+                return new Promise(resolve => {
+                    const onAbort = () => done(null);
+                    const done = (value: unknown) => {
+                        clearTimeout(timer);
+                        job.controller.signal.removeEventListener('abort', onAbort);
+                        job.asks.delete(askId);
+                        resolve(value ?? null);
                     };
-                    try {
-                        body = (await fn(body, ctx)) ?? body;
-                    } catch (e) {
-                        if (job.controller.signal.aborted) throw e;
-                        snapshot.warnings.push(`插件处理请求时出错，已跳过：${(e as Error).message}`);
+                    const timer = setTimeout(() => done(null), ASK_TIMEOUT);
+                    job.controller.signal.addEventListener('abort', onAbort, { once: true });
+                    job.asks.set(askId, done);
+                    emit({ type: 'ask', id: askId, kind, payload });
+                });
+            };
+            const emitPrompt = () => emit({
+                type: 'prompt',
+                model: snapshot.model,
+                parts: result.parts,
+                warnings: snapshot.warnings,
+                tokens: result.tokens,
+                lore: snapshot.lore,
+                tools: snapshot.tools,
+                ...(snapshot.sent ? { sent: snapshot.sent } : {}),
+                ...(snapshot.stages ? { stages: snapshot.stages } : {}),
+            });
+            emit({ type: 'job', jobId: job.id, messageId, swipeId, prefix });
+            emitPrompt();
+
+            const live = (): { current: Chat; message: ChatMessage; swipe: Swipe } | null => {
+                const current = this.store.get<Chat>('chat', chatId);
+                const message = current?.messages.find(m => m.id === messageId);
+                const swipe = message?.swipes.find(s => s.id === swipeId);
+                return current && message && swipe ? { current, message, swipe } : null;
+            };
+
+            let text = '';
+            let reasoning = '';
+            let finish: Swipe['finish'] = 'stop';
+            let error: string | undefined;
+            const request = { messages: result.messages, preset: input.preset, names: { user: input.userName, char: character.name }, extra: result.request };
+            let preparedBody: Record<string, unknown> | undefined;
+            let usedTools = Boolean(result.request?.tools);
+
+            const streamOnce = async (bodyOverride?: Record<string, unknown>, extraOverride?: Record<string, unknown>) => {
+                const activeReq = extraOverride === request.extra ? request : { ...request, extra: extraOverride };
+                const stream = streamChat(link.conn, link.key, activeReq, job.controller.signal, bodyOverride, this.providerHooks(link.conn));
+                let lastFlush = Date.now();
+                for await (const ev of stream) {
+                    if (ev.type === 'text') {
+                        text += ev.text;
+                        emit({ type: 'text', text: ev.text });
+                    } else if (ev.type === 'reasoning') {
+                        reasoning += ev.text;
+                        emit({ type: 'reasoning', text: ev.text });
+                    } else if (ev.type === 'done') {
+                        finish = ev.finish;
+                    }
+                    if (Date.now() - lastFlush > 1000) {
+                        lastFlush = Date.now();
+                        const state = live();
+                        if (!state) { job.controller.abort(); break; }
+                        state.swipe.content = prefix + text;
+                        if (reasoning) state.swipe.reasoning = reasoning;
+                        this.store.markDirty('chat', chatId, 1500);
                     }
                 }
-                if (plain) {
-                    delete body.tools;
-                    delete body.tool_choice;
-                    delete body.toolConfig;
-                }
-                usedTools ||= Boolean(body.tools);
-                if (JSON.stringify(body) !== before) {
-                    snapshot.sent = sentParts(body.messages);
-                    snapshot.tools = toolNames(body);
-                    emitPrompt();
-                }
-            }
-            const stream = streamChat(link.conn, link.key, request, job.controller.signal, body, this.providerHooks(link.conn));
-            let lastFlush = Date.now();
-            for await (const ev of stream) {
-                if (ev.type === 'text') {
-                    text += ev.text;
-                    emit({ type: 'text', text: ev.text });
-                } else if (ev.type === 'reasoning') {
-                    reasoning += ev.text;
-                    emit({ type: 'reasoning', text: ev.text });
-                } else if (ev.type === 'done') {
-                    finish = ev.finish;
-                }
-                if (Date.now() - lastFlush > 1000) {
-                    lastFlush = Date.now();
-                    const { swipe } = live();
-                    swipe.content = prefix + text;
-                    if (reasoning) swipe.reasoning = reasoning;
-                }
-            }
-        };
-        try {
+            };
+
             try {
-                await run(result.request);
+                // Run plugin onRequest hooks ONCE per generation (never re-run on tool-rejection retry).
+                if (!edit && this.plugins.request.length) {
+                    preparedBody = buildBody(link.conn, request, input.preset.context.stream);
+                    const before = JSON.stringify(preparedBody);
+                    const warnCount = snapshot.warnings.length;
+                    for (const { plugin, fn } of this.plugins.requestHooks) {
+                        if (job.controller.signal.aborted) break;
+                        const currentChat = this.store.get<Chat>('chat', chatId);
+                        if (!currentChat) { job.controller.abort(); break; }
+                        const ctx = {
+                            chat: currentChat, character, preset: input.preset, type, messageId, swipeId, userName: input.userName,
+                            warn: (t: string) => { snapshot.warnings.push(t); },
+                            send: (b: Record<string, unknown>) => sendChat(link.conn, link.key, b, job.controller.signal, request.names, this.providerHooks(link.conn)),
+                            progress: (data: unknown) => emit({ type: 'progress', plugin, data }),
+                            trace: (label: string, b: Record<string, unknown>) => {
+                                snapshot.stages = [...(snapshot.stages ?? []), { label, parts: sentParts(b.messages), tools: toolNames(b) }];
+                                emitPrompt();
+                            },
+                            signal: job.controller.signal,
+                            askWindow,
+                        };
+                        try {
+                            preparedBody = (await fn(preparedBody, ctx)) ?? preparedBody;
+                        } catch (e) {
+                            if (job.controller.signal.aborted) throw e;
+                            snapshot.warnings.push(`插件处理请求时出错，已跳过：${(e as Error).message}`);
+                        }
+                    }
+                    if (job.controller.signal.aborted) {
+                        finish = 'aborted';
+                    } else {
+                        usedTools ||= Boolean(preparedBody.tools);
+                        const changed = JSON.stringify(preparedBody) !== before;
+                        if (changed) {
+                            snapshot.sent = sentParts(preparedBody.messages);
+                            snapshot.tools = toolNames(preparedBody);
+                        }
+                        if (changed || snapshot.warnings.length > warnCount) emitPrompt();
+                    }
+                }
+                if (!job.controller.signal.aborted) {
+                    try {
+                        await streamOnce(preparedBody, result.request);
+                    } catch (e) {
+                        const status = (e as { status?: number }).status;
+                        const rejectStatus = status === 400 || status === 422 || status === undefined;
+                        // Retry once without tools only when the endpoint appears to reject tool fields before emitting text.
+                        if (!usedTools || !rejectStatus || text || job.controller.signal.aborted) throw e;
+                        console.warn('[runtime] 接口不接受预设附带的工具，改用普通请求重试：', (e as Error).message);
+                        snapshot.warnings.push('接口不接受预设附带的工具，已改用普通请求重试');
+                        if (preparedBody) {
+                            const { tools: _t, tool_choice: _tc, toolConfig: _cfg, ...plainBody } = preparedBody;
+                            snapshot.sent = sentParts(plainBody.messages);
+                            snapshot.tools = [];
+                            emitPrompt();
+                            await streamOnce(plainBody, undefined);
+                        } else {
+                            snapshot.tools = [];
+                            emitPrompt();
+                            await streamOnce(undefined, undefined);
+                        }
+                    }
+                }
             } catch (e) {
-                // Some endpoints reject tools; retry once with the plain request.
-                if (!usedTools || text || job.controller.signal.aborted) throw e;
-                console.warn('[runtime] 接口不接受预设附带的工具，改用普通请求重试：', (e as Error).message);
-                await run(undefined, true);
+                if (job.controller.signal.aborted) {
+                    finish = 'aborted';
+                } else {
+                    finish = 'error';
+                    error = (e as Error).message;
+                }
             }
-        } catch (e) {
-            if (job.controller.signal.aborted) {
-                finish = 'aborted';
+
+            // If the chat, message or swipe was removed mid-generation, exit cleanly.
+            const liveState = live();
+            if (!liveState) return;
+
+            // Commit: AI-output regex, plugin post-processing, then one change set for the swipe.
+            // 编辑 replies skip both (they are not story text) and apply their edit block instead.
+            if (edit || this.plugins.receive.length) emit({ type: 'finalizing' });
+            const { current, message, swipe } = liveState;
+            let content = prefix + text;
+            const extraOps: Op[] = [];
+            let edits = swipe.edits;
+            const warnBeforeReceive = snapshot.warnings.length;
+            if (edit) {
+                if (finish === 'aborted' || finish === 'error') {
+                    if (content.includes('<card_edit>') && !edits) edits = { results: [], changes: [], note: finish === 'aborted' ? '已中止，修改没有执行' : '生成出错，修改没有执行' };
+                } else if (!edits?.changes.length) {
+                    try {
+                        edits = await applyCardEdits(this.store, character.id, content, edit, finish, { list: this.plugins.editTasks, ctx: this.editTaskContext(current, current.messages) });
+                    } catch (e) {
+                        edits = { results: [], changes: [], note: `修改没有执行：${(e as Error).message}` };
+                    }
+                }
             } else {
-                finish = 'error';
-                error = (e as Error).message;
+                if (finish !== 'error' || text) {
+                    content = applyRegex(this.regexScripts(current), content, 'ai_output', { macros: t => this.macroText(t, current, character) });
+                }
+                for (const fn of this.plugins.receive) {
+                    try {
+                        const out = await fn({ chat: current, character, preset: input.preset, message, swipe, text: content, finish: finish ?? 'stop' });
+                        if (out?.text !== undefined) content = out.text;
+                        if (out?.ops) extraOps.push(...out.ops);
+                        if (out?.background) background.push(out.background);
+                    } catch (e) {
+                        console.warn('[runtime] 插件整理回复时出错，已跳过：', (e as Error).message);
+                        snapshot.warnings.push(`插件整理回复时出错，已跳过：${(e as Error).message}`);
+                    }
+                }
+                // After a story reply arrives, a delivered note is cleared and 聊天 goes back to 剧场.
+                const ended = finish as Swipe['finish'];
+                if ((ended === 'stop' || ended === 'length') && content.trim()) {
+                    const nowReply = replyOptions(current);
+                    if (sentReply.note && nowReply.note === sentReply.note && this.features(current).note) extraOps.push({ op: 'set', path: ['reply', 'note'], value: '' });
+                    if (sentReply.mode === 'chat' && nowReply.mode === 'chat') extraOps.push({ op: 'set', path: ['reply', 'mode'], value: 'theater' });
+                }
+            }
+            if (snapshot.warnings.length > warnBeforeReceive) emitPrompt();
+
+            const latestLive = live();
+            if (!latestLive) return;
+            const latest = latestLive.current;
+            const finalSwipe: Swipe = {
+                ...latestLive.swipe,
+                content,
+                ...(reasoning ? { reasoning } : {}),
+                finish,
+                ...(error ? { error } : {}),
+                model: link.conn.model,
+                chatState: structuredClone({ variables: latest.variables, runtime: latest.runtime }),
+                ...(edits ? { edits } : {}),
+            };
+            const committed = await this.store.apply({
+                target: { kind: 'chat', id: chatId },
+                ops: [{ op: 'set', path: ['messages', `@${messageId}`, 'swipes', `@${swipeId}`], value: finalSwipe }, ...extraOps],
+                author: 'system',
+                journal: false,
+            });
+            let committedChat = committed.resource as Chat;
+            if (extraOps.some(o => o.path[0] === 'variables' || o.path[0] === 'runtime')) {
+                const updatedState = structuredClone({ variables: committedChat.variables, runtime: committedChat.runtime });
+                committedChat = (await this.store.apply({
+                    target: { kind: 'chat', id: chatId },
+                    ops: [{ op: 'set', path: ['messages', `@${messageId}`, 'swipes', `@${swipeId}`, 'chatState'], value: updatedState }],
+                    author: 'system',
+                    journal: false,
+                })).resource as Chat;
+            }
+            const finalMessage = committedChat.messages.find(m => m.id === messageId) as ChatMessage;
+            if (background.length) {
+                followMessageId = messageId;
+                followTrace = (label: string, b: Record<string, unknown>) => {
+                    snapshot.stages = [...(snapshot.stages ?? []), { label, parts: sentParts(b.messages), tools: toolNames(b) }];
+                    emitPrompt();
+                };
+                // Register followUp BEFORE releasing job so busy() never flickers false.
+                followWork = this.startFollowUps(chatId, followMessageId, background, emit, followTrace);
+            }
+            if (error) {
+                emit({ type: 'error', error, message: finalMessage });
+            } else {
+                emit({ type: 'done', message: finalMessage });
             }
         } finally {
+            req.disconnect?.removeEventListener('abort', onDisconnect);
+            for (const resolve of [...job.asks.values()]) resolve(null);
             this.jobs.delete(job.id);
         }
 
-        // Commit: AI-output regex, plugin post-processing, then one change set for the swipe.
-        // 编辑 replies skip both (they are not story text) and apply their edit block instead.
-        if (edit || this.plugins.receive.length) emit({ type: 'finalizing' });
-        const { current, message, swipe } = live();
-        let content = prefix + text;
-        const extraOps: Op[] = [];
-        const background: NonNullable<ReceiveResult['background']>[] = [];
-        let edits = swipe.edits;
-        if (edit) {
-            if (finish === 'aborted' || finish === 'error') {
-                if (content.includes('<card_edit>') && !edits) edits = { results: [], changes: [], note: finish === 'aborted' ? '已中止，修改没有执行' : '生成出错，修改没有执行' };
-            } else if (!edits?.changes.length) {
-                try {
-                    edits = await applyCardEdits(this.store, character.id, content, edit, finish, { list: this.plugins.editTasks, ctx: this.editTaskContext(current, current.messages) });
-                } catch (e) {
-                    edits = { results: [], changes: [], note: `修改没有执行：${(e as Error).message}` };
-                }
-            }
-        } else {
-            if (finish !== 'error' || text) {
-                content = applyRegex(this.regexScripts(current), content, 'ai_output', { macros: t => this.macroText(t, current, character) });
-            }
-            for (const fn of this.plugins.receive) {
-                const out = await fn({ chat: current, character, preset: input.preset, message, swipe, text: content, finish: finish ?? 'stop' });
-                if (out?.text !== undefined) content = out.text;
-                if (out?.ops) extraOps.push(...out.ops);
-                if (out?.background) background.push(out.background);
-            }
-            // After a story reply arrives, a delivered note is cleared and 聊天 goes back to 剧场.
-            const ended = finish as Swipe['finish'];
-            if ((ended === 'stop' || ended === 'length') && content.trim()) {
-                const now = replyOptions(current);
-                if (sentReply.note && now.note === sentReply.note && this.features(current).note) extraOps.push({ op: 'set', path: ['reply', 'note'], value: '' });
-                if (sentReply.mode === 'chat' && now.mode === 'chat') extraOps.push({ op: 'set', path: ['reply', 'mode'], value: 'theater' });
-            }
-        }
-        const latest = this.store.require<Chat>('chat', chatId);
-        const finalSwipe: Swipe = {
-            ...swipe,
-            content,
-            ...(reasoning ? { reasoning } : {}),
-            finish,
-            ...(error ? { error } : {}),
-            model: link.conn.model,
-            chatState: structuredClone({ variables: latest.variables, runtime: latest.runtime }),
-            ...(edits ? { edits } : {}),
-        };
-        const committed = await this.store.apply({
-            target: { kind: 'chat', id: chatId },
-            ops: [{ op: 'set', path: ['messages', `@${messageId}`, 'swipes', `@${swipeId}`], value: finalSwipe }, ...extraOps],
-            author: 'system',
-            journal: false,
-        });
-        const finalMessage = (committed.resource as Chat).messages.find(m => m.id === messageId) as ChatMessage;
-        if (error) {
-            emit({ type: 'error', error, message: finalMessage });
-        } else {
-            emit({ type: 'done', message: finalMessage });
-        }
-        if (background.length) {
-            const trace = (label: string, b: Record<string, unknown>) => {
-                snapshot.stages = [...(snapshot.stages ?? []), { label, parts: sentParts(b.messages), tools: toolNames(b) }];
-                emit({ type: 'prompt', parts: result.parts, warnings: snapshot.warnings, tokens: result.tokens, lore: snapshot.lore, tools: snapshot.tools, sent: snapshot.sent, stages: snapshot.stages });
-            };
-            await this.runFollowUps(chatId, messageId, background, emit, trace);
+        if (followWork) {
+            await followWork;
         }
     }
 
-    /** Runs plugins' background work after a reply, one after another, and reports each change. */
-    private async runFollowUps(chatId: string, messageId: string, list: NonNullable<ReceiveResult['background']>[], emit: (e: GenerateEvent) => void, trace: (label: string, body: Record<string, unknown>) => void) {
+    /** Starts plugins' background work after a reply, one after another, and reports each change. */
+    private startFollowUps(chatId: string, messageId: string, list: NonNullable<ReceiveResult['background']>[], emit: (e: GenerateEvent) => void, trace: (label: string, body: Record<string, unknown>) => void): Promise<void> {
         const controller = new AbortController();
-        const work = (async () => {
+        const timer = setTimeout(() => controller.abort(), FOLLOWUP_TIMEOUT);
+        const promise = (async () => {
             for (const fn of list) {
+                if (controller.signal.aborted || !this.store.get<Chat>('chat', chatId)) break;
                 try {
                     const out = await fn({ signal: controller.signal, trace });
                     if (!out?.ops?.length || !this.store.get<Chat>('chat', chatId)) continue;
@@ -848,13 +1003,12 @@ export class Runtime {
                     console.warn('[runtime] 回复之后的后台处理出错：', (e as Error).message);
                 }
             }
-        })();
-        this.followUps.set(chatId, work);
-        try {
-            await work;
-        } finally {
-            if (this.followUps.get(chatId) === work) this.followUps.delete(chatId);
-        }
+        })().finally(() => {
+            clearTimeout(timer);
+            if (this.followUps.get(chatId)?.promise === promise) this.followUps.delete(chatId);
+        });
+        this.followUps.set(chatId, { promise, controller });
+        return promise;
     }
 
     /** The chat has background work running (the next reply will wait for it). */

@@ -32,23 +32,38 @@ const dataDir = path.resolve(arg('data') ?? path.join(userDir, 'data'));
 
 const logDir = path.join(userDir, 'logs');
 const logFile = path.join(logDir, 'hearth.log');
-mkdirSync(logDir, { recursive: true });
-try {
-    if (statSync(logFile).size > 2 * 1024 * 1024) renameSync(logFile, path.join(logDir, 'hearth.old.log'));
-} catch {
-    // No log yet.
+
+function initLogging() {
+    mkdirSync(logDir, { recursive: true });
+    try {
+        if (statSync(logFile).size > 2 * 1024 * 1024) renameSync(logFile, path.join(logDir, 'hearth.old.log'));
+    } catch {
+        // No log yet, or temporarily locked on Windows.
+    }
+    let broken = false;
+    const logStream = createWriteStream(logFile, { flags: 'a' });
+    logStream.on('error', () => { broken = true; });
+    for (const level of ['log', 'info', 'warn', 'error'] as const) {
+        const original = console[level].bind(console);
+        console[level] = (...args: unknown[]) => {
+            if (!broken) {
+                try {
+                    logStream.write(`${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} ${format(...args)}\n`);
+                } catch {
+                    broken = true;
+                }
+            }
+            original(...args);
+        };
+    }
+    process.on('uncaughtException', error => console.error('未处理的错误：', error));
+    process.on('unhandledRejection', error => console.error('未处理的错误：', error));
 }
-const logStream = createWriteStream(logFile, { flags: 'a' });
-for (const level of ['log', 'info', 'warn', 'error'] as const) {
-    const original = console[level].bind(console);
-    console[level] = (...args: unknown[]) => {
-        logStream.write(`${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} ${format(...args)}\n`);
-        original(...args);
-    };
-}
-const log = { info: console.info, warn: console.warn, error: console.error };
-process.on('uncaughtException', error => console.error('未处理的错误：', error));
-process.on('unhandledRejection', error => console.error('未处理的错误：', error));
+const log = {
+    info: (...args: unknown[]) => console.info(...args),
+    warn: (...args: unknown[]) => console.warn(...args),
+    error: (...args: unknown[]) => console.error(...args),
+};
 
 // ---------------------------------------------------------------------------------------------
 // Network: model requests go through Chromium's network stack, so the system proxy (and PAC
@@ -68,7 +83,7 @@ async function useChromiumNetwork() {
     globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.href : null;
         // Requests to Hearth itself, and anything unusual, keep Node's own fetch.
-        if (!url || !/^https?:/i.test(url) || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\//i.test(url)) {
+        if (!url || !/^https?:/i.test(url) || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(url)) {
             return nodeFetch(input, init);
         }
         return net.fetch(url, init);
@@ -118,9 +133,12 @@ function loadState(): WindowState {
 }
 
 function saveState(state: WindowState) {
+    const tmp = `${stateFile}.${process.pid}.tmp`;
     try {
-        writeFileSync(stateFile, JSON.stringify(state));
+        writeFileSync(tmp, JSON.stringify(state));
+        renameSync(tmp, stateFile);
     } catch (error) {
+        try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
         console.warn('保存窗口位置失败：', error);
     }
 }
@@ -206,12 +224,13 @@ function showWindow() {
 
 /** Quits from the tray menu, after asking when a reply is still being written. */
 async function requestQuit() {
-    if (hearth?.runtime.running()) {
+    if (hearth?.runtime.busy()) {
+        const running = hearth.runtime.running();
         const { response } = await dialog.showMessageBox({
             type: 'warning',
             title: 'Hearth',
-            message: '还有回复正在生成',
-            detail: '现在退出的话，这条回复会停在当前位置。',
+            message: running ? '还有回复正在生成' : '还有后台处理正在进行',
+            detail: running ? '现在退出的话，这条回复会停在当前位置。' : '现在退出的话，这一轮的结算或角色卡请求会被中断。',
             buttons: ['退出', '继续等待'],
             defaultId: 1,
             cancelId: 1,
@@ -250,12 +269,13 @@ async function unsavedOnPage(): Promise<boolean> {
     if (!page || !baseUrl || !isLocal(page.getURL())) return false;
     const answer = page.executeJavaScript('Boolean(window.hearthUnsaved && window.hearthUnsaved())', true).then(Boolean, () => false);
     // A page that does not answer is stuck; restarting does not lose more than it already has.
-    const timeout = new Promise<boolean>(resolve => setTimeout(() => resolve(false), 2000));
-    return Promise.race([answer, timeout]);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 2000); });
+    return Promise.race([answer, timeout]).finally(() => { if (timer) clearTimeout(timer); });
 }
 
 async function canRestart(): Promise<boolean> {
-    if (!hearth || !win || hearth.runtime.busy()) return false;
+    if (!hearth || !win || hearth.runtime.busy() || hearth.updater.busy()) return false;
     const focused = win.isFocused();
     const away = userAway({
         shown: win.isVisible() && !win.isMinimized(),
@@ -293,9 +313,12 @@ function createWindow(state: WindowState, resume: Resume) {
         backgroundColor: nativeTheme.shouldUseDarkColors ? '#181716' : '#fbfaf8',
         webPreferences: { contextIsolation: true, sandbox: true, spellcheck: false },
     });
-    // maximize() also shows the window, so a window that stays hidden is maximized when it is opened.
-    if (state.maximized && resume && !resume.shown) window.once('show', () => window.maximize());
-    else if (state.maximized) window.maximize();
+    // maximize() also shows and focuses the window on Windows, so defer when staying hidden or unfocused.
+    if (state.maximized && resume && (!resume.shown || !resume.focused)) {
+        window.once('focus', () => { if (!window.isDestroyed() && !window.isMaximized()) window.maximize(); });
+    } else if (state.maximized) {
+        window.maximize();
+    }
     window.once('ready-to-show', () => {
         if (!resume || (resume.shown && resume.focused)) window.show();
         else if (resume.shown) window.showInactive();
@@ -359,15 +382,17 @@ function createWindow(state: WindowState, resume: Resume) {
 async function startServer(state: WindowState, updates: AppUpdates): Promise<string> {
     hearth = await createHearth({ root: app.getAppPath(), dataDir, desktop: updates });
     let port: number;
+    const preferred = state.port ?? DEFAULT_PORT;
     try {
-        port = await listen(hearth.server, state.port ?? DEFAULT_PORT, '127.0.0.1');
+        port = await listen(hearth.server, preferred, '127.0.0.1');
+        state.port = port;
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
-        // Another program has the port: take any free one and remember it, so the page's own
-        // settings (stored per address) stay put next time.
+        // Another program temporarily holds the port: pick a free port for this run without
+        // permanently abandoning the remembered origin's localStorage.
         port = await listen(hearth.server, 0, '127.0.0.1');
+        if (!state.port) state.port = DEFAULT_PORT;
     }
-    state.port = port;
     const list = hearth.plugins.list();
     console.log(`Hearth ${hearth.version} 已启动：http://127.0.0.1:${port}`);
     console.log(`数据目录：${dataDir}`);
@@ -383,6 +408,7 @@ if (!app.requestSingleInstanceLock()) {
     // Hearth is already open: that instance shows its window (second-instance below).
     app.quit();
 } else {
+    initLogging();
     app.setAppUserModelId(APP_ID);
     Menu.setApplicationMenu(null);
 
@@ -392,19 +418,22 @@ if (!app.requestSingleInstanceLock()) {
 
     // Write every pending save before the process ends (quitting, or restarting for an update).
     let stopped = false;
+    let stopping = false;
+    const flushStop = async () => {
+        if (stopped || !hearth) return;
+        const running = hearth;
+        await running.stop(0).catch(error => console.error('保存数据失败：', error));
+        stopped = true;
+        running.server.close();
+    };
     app.on('before-quit', event => {
         // From the tray menu, an update restart or the system: from now on the window may close.
         quitting = true;
         if (stopped || !hearth) return;
         event.preventDefault();
-        const running = hearth;
-        void running.stop(0)
-            .catch(error => console.error('保存数据失败：', error))
-            .finally(() => {
-                stopped = true;
-                running.server.close();
-                app.quit();
-            });
+        if (stopping) return;
+        stopping = true;
+        void flushStop().finally(() => app.quit());
     });
 
     void app.whenReady().then(async () => {
@@ -416,12 +445,14 @@ if (!app.requestSingleInstanceLock()) {
             win = createWindow(state, takeResume(state));
             const updates = new AppUpdates(log, app.isPackaged);
             updates.canRestart = canRestart;
-            updates.beforeInstall = () => {
+            updates.beforeInstall = async () => {
+                quitting = true;
                 state.afterUpdate = { at: Date.now(), shown: Boolean(win?.isVisible() && !win.isMinimized()), focused: Boolean(win?.isFocused()) };
                 saveState(state);
+                await flushStop();
             };
-            createTray();
             baseUrl = await startServer(state, updates);
+            createTray();
             saveState(state);
             await win?.loadURL(baseUrl);
             updates.start();

@@ -248,12 +248,15 @@ export interface PluginInfo {
 
 const ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
-/** Compares dotted versions numerically: 1.10.0 > 1.9.3. */
+let importSeq = 0;
+
+/** Compares dotted versions numerically: 1.10.0 > 1.9.3; pre-release suffixes (-dev) share their core version. */
 export function compareVersions(a: string, b: string): number {
-    const pa = a.split(/[.+-]/).map(n => Number.parseInt(n, 10) || 0);
-    const pb = b.split(/[.+-]/).map(n => Number.parseInt(n, 10) || 0);
-    for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
-        const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    const parts = (v: string) => v.split(/[-+]/)[0].split('.').map(n => Number.parseInt(n, 10) || 0);
+    const va = parts(a);
+    const vb = parts(b);
+    for (let i = 0; i < Math.max(va.length, vb.length, 3); i++) {
+        const d = (va[i] ?? 0) - (vb[i] ?? 0);
         if (d) return Math.sign(d);
     }
     return 0;
@@ -346,6 +349,7 @@ export class PluginHost {
 
     async changeControl(id: string, value: unknown, ctx: RequestContext): Promise<Op[]> {
         const at = id.indexOf(':');
+        if (at <= 0) throw Object.assign(new Error('没有这个控件'), { status: 404 });
         const owner = this.hooks.controls.find(h => h.plugin === id.slice(0, at) && this.enabled(h.plugin));
         if (!owner) throw Object.assign(new Error('没有这个控件'), { status: 404 });
         return owner.fn.change(id.slice(at + 1), value, ctx);
@@ -460,8 +464,8 @@ export class PluginHost {
         }
         const entry = path.join(dir, manifest.main ?? 'server.mjs');
         try {
-            // The query makes a replaced file load fresh instead of from the module cache.
-            const mod = await import(`${pathToFileURL(entry).href}?v=${Math.round(statSync(entry).mtimeMs)}`);
+            // The monotonic query makes a replaced file load fresh even within the same mtime tick.
+            const mod = await import(`${pathToFileURL(entry).href}?v=${Math.round(statSync(entry).mtimeMs)}-${++importSeq}`);
             const plugin = (mod.default ?? mod) as HearthPlugin;
             if (typeof plugin?.setup !== 'function') throw new Error('插件没有导出 setup()');
             return await this.use(plugin, manifest, dir, source);

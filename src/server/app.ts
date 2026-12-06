@@ -57,6 +57,7 @@ export interface Hearth {
     store: Store;
     runtime: Runtime;
     plugins: PluginHost;
+    updater: PluginUpdater;
     /** Waits for running replies (up to `timeoutMs`) and writes every pending save. */
     stop(timeoutMs?: number): Promise<void>;
 }
@@ -118,17 +119,24 @@ export async function createHearth(options: HearthOptions): Promise<Hearth> {
     // the libraries. A card's code there has a whole page to itself (nested frames, modules,
     // storage) but is not Hearth's origin: it cannot reach Hearth's window, and the API answers only
     // Hearth's own port.
+    const vendorDir = path.join(webDir, 'vendor');
     const cardServer = createServer((req, res) => {
-        const url = new URL(req.url ?? '/', 'http://localhost');
-        if (req.method === 'GET' && url.pathname === '/frame') {
-            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }).end(FRAME_PAGE);
-            return;
+        try {
+            const url = new URL(req.url ?? '/', 'http://localhost');
+            if (req.method === 'GET' && url.pathname === '/frame') {
+                res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }).end(framePage(ownPort()));
+                return;
+            }
+            if (req.method === 'GET' && url.pathname.startsWith('/vendor/')) {
+                const rel = decodeURIComponent(url.pathname);
+                const file = path.resolve(webDir, path.normalize(rel).replace(/^([/\\]+|\.\.[/\\])+/, ''));
+                if ((file === vendorDir || file.startsWith(vendorDir + path.sep)) && serveFile(res, file)) return;
+            }
+            res.writeHead(404).end();
+        } catch {
+            if (!res.headersSent) res.writeHead(400).end();
+            else if (!res.writableEnded) res.end();
         }
-        if (req.method === 'GET' && url.pathname.startsWith('/vendor/')) {
-            const file = path.join(webDir, path.normalize(url.pathname).replace(/^(\.\.[/\\])+/, ''));
-            if (file.startsWith(path.join(webDir, 'vendor')) && serveFile(res, file)) return;
-        }
-        res.writeHead(404).end();
     });
     let cardOrigin: string | null = null;
     let cardReady: Promise<void> = Promise.resolve();
@@ -169,26 +177,32 @@ export async function createHearth(options: HearthOptions): Promise<Hearth> {
     });
 
     const server = createServer(async (req, res) => {
-        // Only Hearth's own page may call the API: the same port (or the Vite dev server). Card
-        // interfaces run on another port (cardServer below), so they are refused here too.
-        const origin = req.headers.origin;
-        if (origin && !ownOrigin(origin)) {
-            res.writeHead(403).end();
-            return;
-        }
-        if (req.url?.startsWith('/api/')) {
-            if (!(await router.handle(req, res))) {
-                res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"error":"not found"}');
+        try {
+            // Only Hearth's own page may call the API: the same port (or the Vite dev server). Card
+            // interfaces run on another port (cardServer below), so they are refused here too.
+            const origin = req.headers.origin;
+            if (origin && !ownOrigin(origin)) {
+                res.writeHead(403).end();
+                return;
             }
-            return;
-        }
-        const url = new URL(req.url ?? '/', 'http://localhost');
-        const file = path.join(webDir, path.normalize(url.pathname).replace(/^(\.\.[/\\])+/, ''));
-        if (file.startsWith(webDir) && url.pathname !== '/' && serveFile(res, file, url.pathname.startsWith('/assets/'))) {
-            return;
-        }
-        if (!serveFile(res, path.join(webDir, 'index.html'))) {
-            res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('界面还没有构建：请运行 npm run build');
+            if (req.url?.startsWith('/api/')) {
+                if (!(await router.handle(req, res))) {
+                    res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"error":"not found"}');
+                }
+                return;
+            }
+            const url = new URL(req.url ?? '/', 'http://localhost');
+            const rel = decodeURIComponent(url.pathname);
+            const file = path.resolve(webDir, path.normalize(rel).replace(/^([/\\]+|\.\.[/\\])+/, ''));
+            if (file.startsWith(webDir + path.sep) && url.pathname !== '/' && serveFile(res, file, url.pathname.startsWith('/assets/'))) {
+                return;
+            }
+            if (!serveFile(res, path.join(webDir, 'index.html'))) {
+                res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }).end('界面还没有构建：请运行 npm run build');
+            }
+        } catch (error) {
+            if (!res.headersSent) res.writeHead(error instanceof URIError ? 400 : 500).end();
+            else if (!res.writableEnded) res.end();
         }
     });
 
@@ -215,8 +229,10 @@ export async function createHearth(options: HearthOptions): Promise<Hearth> {
         store,
         runtime,
         plugins,
+        updater,
         async stop(timeoutMs = 120000) {
-            await runtime.idle(timeoutMs);
+            if (timeoutMs > 0) await runtime.idle(timeoutMs);
+            else runtime.abortAll();
             await store.flushAll();
         },
     };
@@ -224,11 +240,14 @@ export async function createHearth(options: HearthOptions): Promise<Hearth> {
 
 /**
  * The card origin's only page. Hearth writes the card's document into it (card-frame.ts) once the
- * frame says it is there.
+ * frame says it is there. Only accepts documents from Hearth's own localhost origin.
  */
-const FRAME_PAGE = `<!doctype html><html><head><meta charset="utf-8"></head><body><script>
+function framePage(port: number): string {
+    const ports = port > 0 ? `${port}|5173` : '5173';
+    return `<!doctype html><html><head><meta charset="utf-8"></head><body><script>
+const allowed = /^https?:\\/\\/(?:127\\.0\\.0\\.1|localhost):(?:${ports})$/;
 addEventListener('message', function boot(e) {
-    if (e.source !== parent || !e.data || typeof e.data.hearthDoc !== 'string') return;
+    if (e.source !== parent || !allowed.test(e.origin) || !e.data || typeof e.data.hearthDoc !== 'string') return;
     removeEventListener('message', boot);
     document.open();
     document.write(e.data.hearthDoc);
@@ -236,6 +255,7 @@ addEventListener('message', function boot(e) {
 });
 parent.postMessage({ hearthBoot: location.hash.slice(1) }, '*');
 </script></body></html>`;
+}
 
 /** Listens on `port`; resolves with the port in use, or rejects (EADDRINUSE and other errors). */
 export function listen(server: Server, port: number, host: string): Promise<number> {
