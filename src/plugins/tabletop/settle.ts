@@ -19,7 +19,6 @@ import { clamp, fmt, PROTAGONIST, SKILL_LEVELS } from './rules.ts';
 import { AXES, canonicalName, newCharacter, resolveName, sameBond, upsertBond, type Axis, type SettleLine, type TabletopState } from './sheet.ts';
 
 export const SETTLE_TOOL_NAME = 'hearth_settle';
-const BLOCK = /<结算>([\s\S]*?)(?:<\/结算>|$)/;
 const MAX_ATTRIBUTE_CHANGE = 10;
 const KEEP_LOG = 60;
 
@@ -158,7 +157,7 @@ export function parseSettleArgs(text: string): SettleArgs | null {
 /** "力量160 敏捷120" or "力量×0.8" → { 力量: 160, 敏捷: 120 } */
 function attributePairs(text: string, multiplier = false): Record<string, number> {
     const out: Record<string, number> = {};
-    const re = multiplier ? /([^\s\d×x*:：,，、]+)\s*[×x*]\s*(\d+(?:\.\d+)?)/g : /([^\s\d:：,，、+\-]+)\s*[:：]?\s*(\d+(?:\.\d+)?)/g;
+    const re = multiplier ? /([^\s\d×xX*:：,，、]+)\s*[×xX*]\s*(\d+(?:\.\d+)?)/g : /([^\s\d:：,，、+\-]+)\s*[:：]?\s*(\d+(?:\.\d+)?)/g;
     for (const m of text.matchAll(re)) out[m[1]] = Number(m[2]);
     return out;
 }
@@ -208,6 +207,7 @@ class Settler {
 
     attitude(name: string, changes: Partial<Record<Axis | 'familiarity', number>>, reason: string) {
         if (!Object.values(changes).some(Boolean)) return null;
+        if (this.isProtagonist(name)) throw new Error('主角自己的感情由玩家决定，不记录');
         const from = this.who(name, true);
         if (from === PROTAGONIST) throw new Error('主角自己的感情由玩家决定，不记录');
         const { familiarity = 0, ...axes } = changes;
@@ -226,10 +226,12 @@ class Settler {
     }
 
     bond(a: string, b: string, now: string, reason: string) {
+        if (this.isProtagonist(a) || this.isProtagonist(b)) throw new Error('和主角有关的写在态度里');
+        const nameA = resolveName(this.state, a, this.userName) ?? canonicalName(a, this.userName);
+        const nameB = resolveName(this.state, b, this.userName) ?? canonicalName(b, this.userName);
+        if (!nameA || !nameB || nameA === nameB || !now) throw new Error('需要两个不同的角色和现在的关系');
         const x = this.who(a, true);
         const y = this.who(b, true);
-        if (x === PROTAGONIST || y === PROTAGONIST) throw new Error('和主角有关的写在态度里');
-        if (x === y || !now) throw new Error('需要两个不同的角色和现在的关系');
         const old = this.state.bonds.find(v => sameBond(v, x, y));
         if (old?.text === now) return null;
         const bond = old ?? { between: [x, y] as [string, string], text: now, reasons: [] };
@@ -241,6 +243,7 @@ class Settler {
     }
 
     addStatus(name: string, label: string, effectsText: string, note: string) {
+        if (!label) throw new Error('缺少状态名称');
         const key = this.who(name);
         const c = this.state.characters[key];
         const effects = attributePairs(effectsText, true);
@@ -275,6 +278,7 @@ class Settler {
     }
 
     growth(name: string, item: string, change: string, reason: string) {
+        if (!item) throw new Error('缺少属性或特长名称');
         const key = this.who(name);
         const c = this.state.characters[key];
         if (change.trim() in SKILL_LEVELS) {
@@ -302,7 +306,9 @@ export function applySettleArgs(state: TabletopState, args: SettleArgs, userName
         s.run(`新角色 ${str(it.name)}`, () => s.newCharacter(str(it.name), str(it.attributes), str(it.note)));
     }
     for (const it of items(args.attitudes)) {
-        const changes = Object.fromEntries([...AXES.map(([k]) => k), 'familiarity'].map(k => [k, num(it[k])])) as Partial<Record<Axis | 'familiarity', number>>;
+        const changes: Partial<Record<Axis | 'familiarity', number>> = {};
+        for (const [k, label] of AXES) changes[k] = num(it[k] !== undefined ? it[k] : it[label]);
+        changes.familiarity = num(it.familiarity !== undefined ? it.familiarity : (it['熟悉'] ?? it['熟悉度']));
         s.run(`态度 ${str(it.who)}`, () => s.attitude(str(it.who), changes, str(it.reason)));
     }
     for (const it of items(args.bonds)) {
@@ -326,12 +332,17 @@ export function applySettleArgs(state: TabletopState, args: SettleArgs, userName
 // The older in-reply block
 // ---------------------------------------------------------------------------------------------
 
-/** The reply without its settlement block, and the block's lines. */
+/** The reply without its settlement block, and the block's lines (ignoring thinking blocks). */
 export function extractSettlement(text: string): { text: string; raw: string | null } {
-    const m = text.match(BLOCK);
-    if (!m) return { text, raw: null };
-    const cleaned = (text.slice(0, m.index) + text.slice((m.index ?? 0) + m[0].length)).replace(/```\s*```/g, '').replace(/\n{3,}/g, '\n\n').trim();
-    return { text: cleaned, raw: m[1].trim() };
+    const masked = text.replace(/<(think_nya|report_nya|think|thinking|thought)~?>[\s\S]*?<\/\1~?>/gi, m => ' '.repeat(m.length));
+    const closed = masked.match(/<结算>([\s\S]*?)<\/结算>/);
+    const m = closed ?? masked.match(/(?:^|\n)[ \t]*<结算>([\s\S]*)$/);
+    if (!m || m.index === undefined) return { text, raw: null };
+    const start = closed ? m.index : text.indexOf('<结算>', m.index);
+    const end = closed ? m.index + m[0].length : text.length;
+    const raw = text.slice(start + '<结算>'.length, closed ? end - '</结算>'.length : end).trim();
+    const cleaned = (text.slice(0, start) + text.slice(end)).replace(/```\s*```/g, '').replace(/\n{3,}/g, '\n\n').trim();
+    return { text: cleaned, raw };
 }
 
 const AXIS_BY_LABEL: Record<string, Axis> = Object.fromEntries(AXES.map(([k, l]) => [l, k]));
@@ -340,7 +351,7 @@ const AXIS_BY_LABEL: Record<string, Axis> = Object.fromEntries(AXES.map(([k, l])
 function axisChanges(text: string): Partial<Record<Axis, number>> {
     const out: Partial<Record<Axis, number>> = {};
     for (const m of text.matchAll(/(亲近|怨恨|信任|敬重|畏惧|吸引)\s*([+＋\-－−]\s*\d+(?:\.\d+)?)/g)) {
-        out[AXIS_BY_LABEL[m[1]]] = Number(m[2].replace(/[＋\s]/g, '+').replace(/[－−]/g, '-'));
+        out[AXIS_BY_LABEL[m[1]]] = Number(m[2].replace(/[＋\s]/g, '').replace(/[－−]/g, '-'));
     }
     return out;
 }
@@ -363,8 +374,7 @@ export function applySettlement(state: TabletopState, raw: string, userName: str
                 const p = pair(cells[1] ?? '');
                 if (!p) throw new Error(`看不懂这一行（需要「${kind}｜A→主角｜…｜缘由」）`);
                 if (s.isProtagonist(p[0])) throw new Error('主角自己的感情由玩家决定，不记录');
-                const to = s.who(p[1], true);
-                if (to !== PROTAGONIST) throw new Error('只记录别人对主角的态度；角色之间写「关系」');
+                if (!s.isProtagonist(p[1])) throw new Error('只记录别人对主角的态度；角色之间写「关系」');
                 if (kind === '态度') {
                     const changes = axisChanges(cells[2] ?? '');
                     if (!Object.keys(changes).length) throw new Error('看不懂这一行（需要「态度｜A→主角｜亲近+8｜缘由」）');

@@ -71,7 +71,7 @@ export function applyAttitude(state: TabletopState, from: string, to: string, ch
         if (real) done.push(`${AXIS_LABEL[axis]}${real > 0 ? '+' : ''}${fmt(real)}`);
     }
     const change = done.join(' ');
-    addReason(rel, state.turn, reason, change);
+    if (change) addReason(rel, state.turn, reason, change);
     return change;
 }
 

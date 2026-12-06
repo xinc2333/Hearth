@@ -253,6 +253,7 @@ export function readSheet(v: unknown): Sheet {
 /** What a patch actually wrote: per character its keys, per relation its keys. */
 export interface SheetGiven {
     characters: Record<string, Set<string>>;
+    traits: Record<string, Set<string>>;
     relations: Map<string, Set<string>>;
 }
 
@@ -278,9 +279,15 @@ export function parseSheetPatch(text: string): { sheet: Sheet; given: SheetGiven
     const data = parseYamlObject(text);
     const sheet = readSheet(data);
     if (!Object.keys(sheet.characters).length && !sheet.relations.length && !sheet.bonds.length && !Object.keys(sheet.custom).length) throw new Error('角色表里没有角色，也没有态度');
-    const given: SheetGiven = { characters: {}, relations: new Map() };
+    const given: SheetGiven = { characters: {}, traits: {}, relations: new Map() };
     if (isRecord(data['角色'])) {
-        for (const [name, raw] of Object.entries(data['角色'])) given.characters[name.trim()] = new Set(isRecord(raw) ? Object.keys(raw) : []);
+        for (const [name, raw] of Object.entries(data['角色'])) {
+            const key = name.trim();
+            given.characters[key] = new Set(isRecord(raw) ? Object.keys(raw) : []);
+            if (isRecord(raw) && isRecord(raw['性格'])) {
+                given.traits[key] = new Set(Object.keys(raw['性格']));
+            }
+        }
     }
     if (Array.isArray(data['态度'])) {
         for (const raw of data['态度']) {
@@ -313,7 +320,16 @@ export function mergeSheet(base: Sheet, patch: Sheet, given?: SheetGiven): Sheet
         }
         if (keys.has('属性')) Object.assign(old.attributes, c.attributes);
         if (keys.has('特长')) Object.assign(old.skills, c.skills);
-        if (keys.has('性格')) Object.assign(old.traits, c.traits);
+        if (keys.has('性格')) {
+            const traitKeys = given?.traits?.[name];
+            if (traitKeys) {
+                for (const tk of traitKeys) {
+                    if (tk === '敏感' || tk === '记仇' || tk === '多疑') old.traits[tk] = c.traits[tk];
+                }
+            } else {
+                Object.assign(old.traits, c.traits);
+            }
+        }
         if (keys.has('状态')) old.status = c.status;
         if (keys.has('别名')) old.aliases = c.aliases;
         if (keys.has('依据')) old.basis = c.basis;
@@ -340,9 +356,9 @@ export function mergeSheet(base: Sheet, patch: Sheet, given?: SheetGiven): Sheet
     return next;
 }
 
-export function removeCharacter(sheet: Sheet, name: string): Sheet {
+export function removeCharacter(sheet: Sheet, name: string, userName = ''): Sheet {
     const next = structuredClone(sheet);
-    const key = resolveName(next, name);
+    const key = resolveName(next, name, userName);
     if (!key) throw new Error(`角色表里没有「${name}」`);
     delete next.characters[key];
     next.relations = next.relations.filter(r => r.from !== key && r.to !== key);
@@ -400,14 +416,18 @@ export function sheetToYaml(sheet: Sheet): string {
 
 /** The sheet key a name refers to: exact name, alias, the user's name or 主角/我/你 for the protagonist. */
 export function resolveName(sheet: Pick<Sheet, 'characters'>, name: string, userName = ''): string | null {
-    const n = name.replace(/[（(].*?[)）]/g, '').trim();
+    const trimmed = name.trim();
+    const stripped = trimmed.replace(/[（(].*?[)）]/g, '').trim();
+    const n = stripped || trimmed.replace(/^[（(]|[)）]$/g, '').trim();
     if (!n) return null;
-    if (sheet.characters[n]) return n;
-    if (n === PROTAGONIST || n === userName || /^(我|你|玩家|用户|\{\{user\}\})$/i.test(n)) return sheet.characters[PROTAGONIST] ? PROTAGONIST : null;
-    for (const [key, c] of Object.entries(sheet.characters)) {
-        if (c.aliases.includes(n)) return key;
+    if (Object.hasOwn(sheet.characters, n)) return n;
+    if (n === PROTAGONIST || (userName && n === userName) || /^(我|你|玩家|用户|\{\{user\}\})$/i.test(n)) {
+        return Object.hasOwn(sheet.characters, PROTAGONIST) ? PROTAGONIST : null;
     }
     const lower = n.toLowerCase();
+    for (const [key, c] of Object.entries(sheet.characters)) {
+        if (c.aliases.some(a => a === n || a.toLowerCase() === lower)) return key;
+    }
     for (const key of Object.keys(sheet.characters)) {
         if (key.toLowerCase() === lower) return key;
     }
@@ -416,8 +436,10 @@ export function resolveName(sheet: Pick<Sheet, 'characters'>, name: string, user
 
 /** The name to file a new character under (主角 for the user). */
 export function canonicalName(name: string, userName = ''): string {
-    const n = name.replace(/[（(].*?[)）]/g, '').trim();
-    return n === userName || /^(我|你|玩家|用户)$/.test(n) ? PROTAGONIST : n;
+    const trimmed = name.trim();
+    const stripped = trimmed.replace(/[（(].*?[)）]/g, '').trim();
+    const n = stripped || trimmed.replace(/^[（(]|[)）]$/g, '').trim();
+    return (userName && n === userName) || /^(我|你|玩家|用户|\{\{user\}\})$/i.test(n) ? PROTAGONIST : n;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -530,6 +552,7 @@ export function messageData(message: ChatMessage | undefined): MessageData | und
  */
 export function stateBefore(chat: Pick<Chat, 'messages' | 'plugins'>, index: number, character?: Pick<Character, 'extra'> | null): TabletopState | null {
     for (let i = Math.min(index, chat.messages.length) - 1; i >= 0; i--) {
+        if (chat.messages[i].hidden) continue;
         const state = swipeData(chat.messages[i])?.state;
         if (state) return normalizeSheet(state);
     }
@@ -568,6 +591,11 @@ export function applyYamlEdit(state: TabletopState, text: string): TabletopState
             }
         }
         rel.familiarity = r.familiarity;
+        const oldTexts = old.reasons.map(x => x.text);
+        const newTexts = r.reasons.map(x => x.text);
+        if (JSON.stringify(oldTexts) !== JSON.stringify(newTexts)) {
+            rel.reasons = r.reasons.map(nr => old.reasons.find(or => or.text === nr.text) ?? nr);
+        }
         next.relations.push(rel);
     }
     return next;

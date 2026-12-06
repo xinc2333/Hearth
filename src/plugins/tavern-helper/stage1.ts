@@ -30,7 +30,9 @@ export function stage1Script(preset: Preset): string | null {
 // The environment, evaluated inside the sandbox. `__in` is the Stage1Input as JSON.
 const PRELUDE = `
 const __clone = v => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
-const __merge = (a, b) => { const out = __clone(a ?? {}); for (const [k, v] of Object.entries(b ?? {})) out[k] = v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k]) ? __merge(out[k], v) : __clone(v); return out; };
+const __unsafe = k => k === '__proto__' || k === 'constructor' || k === 'prototype';
+const __merge = (a, b) => { const out = __clone(a ?? {}); for (const [k, v] of Object.entries(b ?? {})) { if (__unsafe(k)) continue; out[k] = v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k]) ? __merge(out[k], v) : __clone(v); } return out; };
+const __insertOnly = (a, b) => { const out = __clone(a ?? {}); for (const [k, v] of Object.entries(b ?? {})) { if (__unsafe(k)) continue; if (!Object.prototype.hasOwnProperty.call(out, k)) out[k] = __clone(v); else if (v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) out[k] = __insertOnly(out[k], v); } return out; };
 const __store = Object.assign({}, __in.localStorage);
 const localStorage = {
   getItem: k => (Object.prototype.hasOwnProperty.call(__store, k) ? __store[k] : null),
@@ -45,7 +47,7 @@ const __type = o => (o && typeof o.type === 'string' && __vars[o.type] ? o.type 
 const getVariables = (o = {}) => __clone(__vars[__type(o)]);
 const replaceVariables = (v, o = {}) => { __vars[__type(o)] = __clone(v ?? {}); };
 const insertOrAssignVariables = (v, o = {}) => { const t = __type(o); __vars[t] = __merge(__vars[t], v); return __clone(__vars[t]); };
-const insertVariables = insertOrAssignVariables;
+const insertVariables = (v, o = {}) => { const t = __type(o); __vars[t] = __insertOnly(__vars[t], v); return __clone(__vars[t]); };
 const deleteVariable = (path, o = {}) => { const t = __type(o); const segs = String(path).split('.'); let c = __vars[t]; for (const s of segs.slice(0, -1)) { if (c == null) return { variables: __clone(__vars[t]), delete_occurred: false }; c = c[s]; } const had = c != null && Object.prototype.hasOwnProperty.call(c, segs[segs.length - 1]); if (had) delete c[segs[segs.length - 1]]; return { variables: __clone(__vars[t]), delete_occurred: had }; };
 const updateVariablesWith = (fn, o = {}) => { const t = __type(o); const r = fn(__clone(__vars[t])); const apply = v => { if (v && typeof v === 'object') __vars[t] = __clone(v); return __clone(__vars[t]); }; return r && typeof r.then === 'function' ? r.then(apply) : apply(r); };
 const __noop = () => {};
@@ -58,20 +60,24 @@ const __ctx = {
   saveMetadataDebounced: __noop, saveMetadata: async () => {}, saveSettingsDebounced: __noop,
 };
 const SillyTavern = Object.assign({ getContext: () => __ctx }, __ctx);
+let __timerSeq = 0;
+const __clearedTimers = new Set();
+const __setTimeout = (f) => { const id = ++__timerSeq; Promise.resolve().then(() => { if (!__clearedTimers.delete(id) && typeof f === 'function') f(); }); return id; };
+const __clearTimeout = (id) => { if (id) __clearedTimers.add(id); };
 const __window = Object.assign({}, __in.windowState, {
   localStorage, SillyTavern, eventSource,
   getVariables, replaceVariables, insertOrAssignVariables, insertVariables, deleteVariable, updateVariablesWith,
   CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
   Event: class Event { constructor(type) { this.type = type; } },
   dispatchEvent: () => true, addEventListener: __noop, removeEventListener: __noop,
-  setTimeout: (f) => { Promise.resolve().then(f); return 0; }, clearTimeout: __noop,
+  setTimeout: __setTimeout, clearTimeout: __clearTimeout,
   console: { log: __noop, warn: __noop, error: __noop, info: __noop, debug: __noop },
 });
 __window.window = __window; __window.top = __window; __window.parent = __window; __window.self = __window; __window.globalThis = __window;
 const window = __window, top = __window, parent = __window, self = __window;
 const TavernHelper = { getVariables, replaceVariables, insertOrAssignVariables, insertVariables, deleteVariable, updateVariablesWith };
 const console = __window.console;
-const setTimeout = __window.setTimeout, clearTimeout = __noop;
+const setTimeout = __setTimeout, clearTimeout = __clearTimeout;
 const structuredClone = __clone;
 const __windowKeys = new Set(Object.keys(__window));
 `;
@@ -83,11 +89,11 @@ const EPILOGUE = `
     if (__windowKeys.has(k) && !Object.prototype.hasOwnProperty.call(__in.windowState, k)) continue;
     if (k.startsWith('__') || Object.prototype.hasOwnProperty.call(__in.windowState, k)) { try { state[k] = __clone(v); } catch {} }
   }
-  return { request: out && typeof out === 'object' ? out : __in.request, chatMetadata: __ctx.chatMetadata, vars: { chat: __vars.chat, message: __vars.message, global: __vars.global, preset: __vars.preset }, windowState: state, localStorage: __store };
+  return { request: out && typeof out === 'object' ? out : __req, chatMetadata: __ctx.chatMetadata, vars: { chat: __vars.chat, message: __vars.message, global: __vars.global, preset: __vars.preset }, windowState: state, localStorage: __store };
 })`;
 
 export async function runStage1(api: PluginApi, script: string, input: Stage1Input, timeoutMs = 8000): Promise<Stage1Output> {
-    const code = `(() => { const __in = ${JSON.stringify(input)};\n${PRELUDE}\nreturn Promise.resolve((${script})({ request: __clone(__in.request) }))${EPILOGUE}; })()`;
+    const code = `(() => { const __in = ${JSON.stringify(input)}; const __req = JSON.parse(JSON.stringify(__in.request));\n${PRELUDE}\nreturn Promise.resolve((\n${script}\n)({ request: __req }))${EPILOGUE}; })()`;
     const out = await api.sandbox.run(code, () => undefined, timeoutMs) as Stage1Output | null;
     if (!out || typeof out !== 'object' || !out.request) throw new Error('预设的请求脚本没有返回请求');
     return out;

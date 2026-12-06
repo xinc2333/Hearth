@@ -13,17 +13,21 @@ import type { Chat } from '../src/core/types.ts';
 import { buildBody } from '../src/server/providers/openai.ts';
 import plugin from '../src/plugins/tavern-helper/index.ts';
 import { consoleEnabled } from '../src/plugins/tavern-helper/console.ts';
+import { spresetConfig } from '../src/plugins/tavern-helper/spreset.ts';
 import { PluginHost } from '../src/server/plugins.ts';
 import { Runtime } from '../src/server/runtime.ts';
 import { Store } from '../src/server/store.ts';
-import { MEOWSSIAH } from './fixtures.ts';
+import { SPRESET_PRESET } from './fixtures.ts';
 
-test('Meowssiah: its own request script shapes the request, and the console switches change it', { skip: !existsSync(MEOWSSIAH) }, async t => {
+test('SPreset: its own request script shapes the request, and the console switches change it', { skip: !existsSync(SPRESET_PRESET) }, async t => {
     const dir = await mkdtemp(path.join(tmpdir(), 'hearth-stage1-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const store = new Store(dir);
     store.load();
-    const preset = await store.create(importStPreset(JSON.parse(readFileSync(MEOWSSIAH, 'utf8')), 'Meowssiah', 'm.json'));
+    const preset = await store.create(importStPreset(JSON.parse(readFileSync(SPRESET_PRESET, 'utf8')), 'SPresetFixture', 'spreset-preset.json'));
+    const binding = Object.values((spresetConfig(preset)?.ToolBindings ?? {}) as Record<string, { enabled?: boolean; resolvedName?: string; form?: { name?: string } }>).find(b => b?.enabled);
+    const replyToolName = binding?.resolvedName ?? binding?.form?.name;
+    assert.ok(replyToolName);
     await store.saveSettings({ presetId: preset.id });
     assert.ok(consoleEnabled(preset));
     const host = new PluginHost(store, '0.6.0');
@@ -54,7 +58,7 @@ test('Meowssiah: its own request script shapes the request, and the console swit
     assert.deepEqual(theater.warnings, []);
     assert.ok(theater.ms < 5000, `Stage 1 took ${theater.ms} ms`);
     assert.equal(theater.body.tool_choice, 'required');
-    const reply = theater.body.tools?.find(x => x.function.name === 'soliumbra_reply');
+    const reply = theater.body.tools?.find(x => x.function.name === replyToolName);
     assert.ok(reply, 'the preset binds its reply tool');
     const sent = JSON.stringify(theater.body.messages);
     assert.ok(!/catgodml|run_tool_replacement|<\|sep\|>/.test(sent), 'the preset strips its own markers');
@@ -69,7 +73,7 @@ test('Meowssiah: its own request script shapes the request, and the console swit
     await change('mode', 'chat');
     await change('note', '这一轮多写环境描写');
     const chatMode = await request();
-    const think = chatMode.body.tools?.find(x => x.function.name === 'soliumbra_reply')!.function.parameters.properties.think_nya.description;
+    const think = chatMode.body.tools?.find(x => x.function.name === replyToolName)!.function.parameters.properties.think_nya.description;
     assert.match(think!, /本体的身份/, 'chat mode uses the preset\'s own chat-mode wording');
     assert.ok(JSON.stringify(chatMode.body.messages).includes('这一轮多写环境描写'), 'the note goes into the request');
     const meta = store.require<Chat>('chat', chat.id).plugins?.['tavern-helper']?.chatMetadata as { catgod_oracle?: { oracleState?: { mode: string; deepThink: boolean; note: { text: string } } } };

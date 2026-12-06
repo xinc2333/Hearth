@@ -14,11 +14,32 @@ const MIN_NAME_LENGTH = 2;
 const isStory = (m: ChatMessage) => m.mode !== 'edit' && !m.hidden;
 const textOf = (m: ChatMessage | undefined) => m?.swipes[m.activeSwipe]?.content ?? '';
 
+/** Removes thinking, variable patches and embedded HTML widgets so status bars do not mark everyone on scene. */
+function visibleProse(text: string): string {
+    return text
+        .replace(/<(think_nya|report_nya|think|thinking|thought|UpdateVariable|结算)~?>[\s\S]*?<\/\1~?>/gi, '')
+        .replace(/```html[\s\S]*?```/gi, '')
+        .replace(/<(style|script)[\s\S]*?<\/\1>/gi, '')
+        .replace(/<!DOCTYPE[\s\S]*?<\/html>/gi, '');
+}
+
+function hasName(haystack: string, lowerHay: string, name: string): boolean {
+    if (name.length < MIN_NAME_LENGTH) return false;
+    if (/^[A-Za-z0-9_ -]+$/.test(name)) {
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, 'i').test(haystack);
+    }
+    return lowerHay.includes(name.toLowerCase());
+}
+
 /** Sheet characters whose name or alias appears in the text. */
 export function mentioned(state: Pick<TabletopState, 'characters'>, text: string): string[] {
     if (!text) return [];
+    const clean = visibleProse(text);
+    if (!clean) return [];
+    const lower = clean.toLowerCase();
     return Object.entries(state.characters)
-        .filter(([name, c]) => [name, ...c.aliases].some(n => n.length >= MIN_NAME_LENGTH && text.includes(n)))
+        .filter(([name, c]) => [name, ...c.aliases].some(n => hasName(clean, lower, n)))
         .map(([name]) => name);
 }
 

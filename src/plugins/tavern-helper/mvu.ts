@@ -6,15 +6,23 @@ import YAML from 'yaml';
 
 import { replyOptions } from '../../core/reply.ts';
 import { deepMerge, stateAt, toYaml } from '../../core/state.ts';
-import type { Character, Lorebook } from '../../core/types.ts';
+import type { Character, Chat, Lorebook, Persona } from '../../core/types.ts';
 import type { PluginApi } from '../../server/plugins.ts';
 import { applyMvuCommands, parseMvuCommands } from './mvu-commands.ts';
 import { parseWithSchema, schemaScript } from './mvu-schema.ts';
 
 const PLACEHOLDER = '<StatusPlaceHolderImpl/>';
 
-function books(api: PluginApi, character: Character): Lorebook[] {
-    return character.lorebookIds.map(id => api.store.get<Lorebook>('lorebook', id)).filter((b): b is Lorebook => Boolean(b));
+function books(api: PluginApi, character: Character, chat?: Pick<Chat, 'lorebookId' | 'personaId'>): Lorebook[] {
+    const settings = api.store.settings;
+    const persona = api.store.get<Persona>('persona', chat?.personaId ?? settings?.personaId);
+    const ids = new Set<string>([
+        ...(chat?.lorebookId ? [chat.lorebookId] : []),
+        ...(persona?.lorebookId ? [persona.lorebookId] : []),
+        ...character.lorebookIds,
+        ...(settings?.lore?.globalLorebookIds ?? []),
+    ]);
+    return [...ids].map(id => api.store.get<Lorebook>('lorebook', id)).filter((b): b is Lorebook => Boolean(b));
 }
 
 /** Initial variables: every [initvar] entry (enabled or not), parsed as YAML/JSON and merged. */
@@ -68,9 +76,12 @@ function usesPlaceholder(character: Character): boolean {
     return character.regex.some(r => r.find.includes('StatusPlaceHolderImpl'));
 }
 
-/** Macro expansion for [initvar] entries, with the user's and the character's names. */
-function expander(api: PluginApi, character: Character): (text: string) => string {
-    const ctx = api.macros.context({ user: api.store.settings.userName || 'User', char: character.name });
+/** Macro expansion for [initvar] entries, with the active persona's and the character's names. */
+function expander(api: PluginApi, character: Character, chat?: Pick<Chat, 'personaId'>): (text: string) => string {
+    const settings = api.store.settings;
+    const persona = api.store.get<Persona>('persona', chat?.personaId ?? settings?.personaId);
+    const user = persona?.name || settings?.userName || 'User';
+    const ctx = api.macros.context({ user, char: character.name });
     return text => api.macros.evaluate(text, ctx);
 }
 
@@ -88,9 +99,9 @@ async function withSchema(api: PluginApi, character: Character, stat: Record<str
 export function setupMvu(api: PluginApi) {
     {
         api.onChatCreate(async ({ chat, character }) => {
-            const list = books(api, character);
+            const list = books(api, character, chat);
             if (!isMvuCard(character, list)) return;
-            const init = await withSchema(api, character, initialVariables(list, expander(api, character)) ?? {});
+            const init = await withSchema(api, character, initialVariables(list, expander(api, character, chat)) ?? {});
             for (const message of chat.messages) {
                 for (const swipe of message.swipes) {
                     const commands = parseMvuCommands(swipe.content);
@@ -101,21 +112,26 @@ export function setupMvu(api: PluginApi) {
         });
 
         api.onAfterReceive(async ({ chat, character, message, swipe, text, finish }) => {
-            const list = books(api, character);
+            if (finish === 'error' || finish === 'aborted') return;
+            const list = books(api, character, chat);
             if (!isMvuCard(character, list)) return;
             const index = chat.messages.findIndex(m => m.id === message.id);
             const previous = stateAt(chat.messages, index - 1)?.stat_data as Record<string, unknown> | undefined;
-            const base = previous ?? initialVariables(list, expander(api, character)) ?? {};
+            const base = previous ?? initialVariables(list, expander(api, character, chat)) ?? {};
             let body = text.replace(PLACEHOLDER, '').trimEnd();
             let commands = parseMvuCommands(body);
             let source = 'reply';
-            // 聊天 talks with the AI outside the story: nothing to ask for when it writes no update.
-            if (!commands.length && body && (finish === 'stop' || finish === 'length') && replyOptions(chat).mode !== 'chat') {
+            const stripped = body.replace(/<(think|thinking|thought|think_nya)~?>[\s\S]*?<\/\1~?>/gi, '');
+            const hasClosedBlock = /<UpdateVariable>[\s\S]*?<\/UpdateVariable>/i.test(stripped);
+            // 聊天 talks with the AI outside the story; an explicit closed <UpdateVariable> (even []) means the model already handled it.
+            if (!commands.length && !hasClosedBlock && body && (finish === 'stop' || finish === 'length') && replyOptions(chat).mode !== 'chat') {
                 try {
-                    const lastUser = [...chat.messages.slice(0, index)].reverse().find(m => m.role === 'user');
-                    const block = await requestUpdate(api, list, base, body, lastUser?.name ?? 'User', character.name, lastUser?.swipes[lastUser.activeSwipe]?.content ?? '');
+                    const lastUser = [...chat.messages.slice(0, index)].reverse().find(m => m.role === 'user' && m.mode !== 'edit');
+                    const persona = api.store.get<Persona>('persona', chat.personaId ?? api.store.settings?.personaId);
+                    const userName = lastUser?.name || persona?.name || api.store.settings?.userName || 'User';
+                    const block = await requestUpdate(api, list, base, body, userName, character.name, lastUser?.swipes[lastUser.activeSwipe]?.content ?? '');
                     if (block) {
-                        body = `${body}\n\n${block}`;
+                        body = `${body.replace(/<UpdateVariable>[\s\S]*$/i, '').trimEnd()}\n\n${block}`;
                         commands = parseMvuCommands(block);
                         source = 'fallback';
                     }

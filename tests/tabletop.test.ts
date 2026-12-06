@@ -1,5 +1,5 @@
 // 跑团: dice, attitudes, settlement, the card sheet, and full turns through a plain preset and
-// through the Meowssiah preset (a tool conversation built by its own request script).
+// through an SPreset preset (a tool conversation built by its own request script).
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -25,8 +25,9 @@ import { DEFAULT_RULES, successChance, successLine, tierOf } from '../src/plugin
 import { applySettleArgs, applySettlement, extractSettlement } from '../src/plugins/tabletop/settle.ts';
 import { sceneOf } from '../src/plugins/tabletop/scene.ts';
 import { cardSheet, emptyAxes, normalizeSheet, parseSheetYaml, relationValue, sheetToYaml, stateFromSheet, type CheckView, type Relation, type Sheet, type SwipeData, type TabletopState } from '../src/plugins/tabletop/sheet.ts';
+import { spresetConfig } from '../src/plugins/tavern-helper/spreset.ts';
 import { stateText } from '../src/plugins/tabletop/text.ts';
-import { MEOWSSIAH } from './fixtures.ts';
+import { SPRESET_PRESET } from './fixtures.ts';
 
 const SHEET_YAML = `
 角色:
@@ -419,11 +420,14 @@ test('跑团 with a plain preset: ruling, reply and settlement as three steps', 
     assert.equal(runtime.lastPrompt(chat.id)?.stages?.length, 3, 'two ruling rounds and the settlement are in the prompt trace');
 });
 
-test('跑团 with Meowssiah: the steps continue its tool conversation, with the same tools', { skip: !existsSync(MEOWSSIAH) }, async t => {
+test('跑团 with SPreset: the steps continue its tool conversation, with the same tools', { skip: !existsSync(SPRESET_PRESET) }, async t => {
     const dir = await mkdtemp(path.join(tmpdir(), 'hearth-tabletop-turn-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const mock = await mockModel(t, '<game>后门的锁咔哒一声。林晚回过头。</game>');
-    const imported = importStPreset(JSON.parse(readFileSync(MEOWSSIAH, 'utf8')), 'Meowssiah', 'm.json') as Preset;
+    const imported = importStPreset(JSON.parse(readFileSync(SPRESET_PRESET, 'utf8')), 'SPresetFixture', 'spreset-preset.json') as Preset;
+    const binding = Object.values((spresetConfig(imported)?.ToolBindings ?? {}) as Record<string, { enabled?: boolean; resolvedName?: string; form?: { name?: string } }>).find(b => b?.enabled);
+    const replyToolName = binding?.resolvedName ?? binding?.form?.name;
+    assert.ok(replyToolName);
     const { store, runtime, chat } = await tabletopRuntime(dir, imported, mock.url);
     const control = () => runtime.controls(store.require<Chat>('chat', chat.id)).find(c => c.id === 'tabletop:pass');
     assert.ok(control(), 'the 检定绝对通过 switch appears for a card with a sheet');
@@ -437,9 +441,9 @@ test('跑团 with Meowssiah: the steps continue its tool conversation, with the 
     const names = (b: any) => b.tools.map((x: any) => x.function.name);
     assert.deepEqual(names(first), names(narration));
     assert.deepEqual(names(settle), names(narration), 'all three steps declare the same tools');
-    assert.ok(names(first).includes('soliumbra_reply'));
-    assert.equal(first.toolConfig.functionCallingConfig.allowedFunctionNames[0], 'hearth_check');
-    assert.equal(narration.tool_choice.function.name, 'soliumbra_reply', 'the reply still goes through the preset\'s reply tool');
+    assert.ok(names(first).includes(replyToolName));
+    if (first.toolConfig) assert.equal(first.toolConfig.functionCallingConfig.allowedFunctionNames[0], 'hearth_check');
+    assert.equal(narration.tool_choice.function.name, replyToolName, 'the reply still goes through the preset\'s reply tool');
     assert.equal(first.messages.at(-2).tool_calls[0].function.name, 'context');
     assert.match(first.messages.at(-1).content, /【DM 裁定】/);
     assert.match(second.messages.at(-1).content, /掷骰结果/);
@@ -448,10 +452,10 @@ test('跑团 with Meowssiah: the steps continue its tool conversation, with the 
     assert.ok(!sentBefore.includes('<<<|hearth') && !sentBefore.includes('【DM 裁定】') && !sentBefore.includes('【写作要求】'), 'the 跑团 entries never go out as ordinary entries');
     assert.deepEqual(settle.messages.slice(0, narration.messages.length), narration.messages);
     const replyCall = settle.messages[narration.messages.length].tool_calls[0];
-    assert.equal(replyCall.function.name, 'soliumbra_reply');
+    assert.equal(replyCall.function.name, replyToolName);
     assert.equal(JSON.parse(replyCall.function.arguments).game_content, '<game>后门的锁咔哒一声。林晚回过头。</game>');
     assert.match(settle.messages.at(-1).content, /【结算】/);
-    assert.equal(settle.toolConfig.functionCallingConfig.allowedFunctionNames[0], 'hearth_settle');
+    if (settle.toolConfig) assert.equal(settle.toolConfig.functionCallingConfig.allowedFunctionNames[0], 'hearth_settle');
 
     let current = store.require<Chat>('chat', chat.id);
     let reply = current.messages.at(-1)!;

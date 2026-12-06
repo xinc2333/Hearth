@@ -98,7 +98,7 @@ export const adaptTask: EditTask = {
         if (op.action === '删除') {
             if (!op.path.length) throw new Error('请写明要删除哪个角色，例如「跑团角色表 › 林晚」');
             if (!current) throw new Error('这张卡还没有跑团角色表');
-            const next = removeCharacter(current, op.path[0]);
+            const next = removeCharacter(current, op.path[0], ctx.userName);
             return { ops: write(next), label: `${ADDRESS} › ${op.path[0]}`, before, after: sheetToYaml(next) };
         }
         if (op.action !== '改写' && op.action !== '新增') throw new Error(`${ADDRESS}只支持【改写】和【删除】`);

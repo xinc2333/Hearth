@@ -7324,7 +7324,29 @@ var TAGS = {
 };
 var PRIORITY = ["think_nya", "game_content", "game", "story_body", "extra", "options", "summary", "comment"];
 function unescapeJson(str) {
-  return str.replace(/\\n/g, "\n").replace(/\\r/g, "\r").replace(/\\t/g, "	").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  return str.replace(/\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g, (m, hex, ch) => {
+    if (hex) return String.fromCharCode(parseInt(hex, 16));
+    switch (ch) {
+      case "n":
+        return "\n";
+      case "r":
+        return "\r";
+      case "t":
+        return "	";
+      case "b":
+        return "\b";
+      case "f":
+        return "\f";
+      case '"':
+        return '"';
+      case "/":
+        return "/";
+      case "\\":
+        return "\\";
+      default:
+        return m;
+    }
+  });
 }
 function parsePartialArgs(raw) {
   const result = {};
@@ -7349,11 +7371,13 @@ function formatReplyArgs(args) {
   if (typeof args.content === "string" && Object.keys(args).length === 1) {
     return args.content;
   }
-  const extra = Object.keys(args).filter((k) => !PRIORITY.includes(k) && k !== "nya_oath");
+  const skip = /* @__PURE__ */ new Set(["nya_oath"]);
+  const extra = Object.keys(args).filter((k) => !PRIORITY.includes(k) && !skip.has(k));
   const parts = [];
   for (const key of [...PRIORITY, ...extra]) {
     if (!(key in args)) continue;
-    let value = String(args[key] ?? "").trim();
+    const raw = args[key];
+    let value = (typeof raw === "string" ? raw : Array.isArray(raw) ? raw.map((x) => typeof x === "string" ? x : JSON.stringify(x)).join("\n") : raw && typeof raw === "object" ? JSON.stringify(raw, null, 2) : String(raw ?? "")).trim();
     if (!value) continue;
     if (/^\[?\s*REDACTED\b/i.test(value)) continue;
     if (key === "think_nya") {
@@ -7394,14 +7418,14 @@ function repairJson(body) {
   }
   return out;
 }
-var WRAPPER_START = /^(?:\s*(?:<[|｜][^>\n]{0,48}[|｜]>|<\/?tool_call>|[a-z_]{2,40}(?=\s*(?:\(|\n|<[|｜]|\{))\s*\(?))+\s*(?=\{)/i;
+var WRAPPER_START = /^(?:\s*(?:<[|｜][^>\n]{0,48}[|｜]>|<\/?tool_call>|[a-z0-9_-]{1,64}(?=\s*(?:\(|\n|<[|｜]|\{))\s*\(?))+\s*(?=\{)/i;
 var WRAPPER_END = /\)?\s*(?:<\/?[|｜]?[^>\n]{0,48}[|｜]?>|<\/tool_call>)*\s*$/;
 function fromReplyJson(text) {
   let body = text.trim();
   const fence = body.match(/^```(?:json)?\s*\n?([\s\S]*?)(?:\n?```)?$/);
   if (fence && fence[1].trim().startsWith("{")) body = fence[1].trim();
   body = body.replace(WRAPPER_START, "");
-  if (!body.startsWith("{") || !REPLY_KEYS.test(body.slice(0, 400))) {
+  if (!body.startsWith("{") || !REPLY_KEYS.test(body.slice(0, 2e3))) {
     return null;
   }
   const lastBrace = body.lastIndexOf("}");
@@ -7411,11 +7435,20 @@ function fromReplyJson(text) {
   let args = null;
   try {
     const parsed = JSON.parse(repairJson(body));
-    if (parsed && typeof parsed === "object") {
-      args = parsed.arguments && typeof parsed.arguments === "object" ? parsed.arguments : parsed;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (typeof parsed.arguments === "string") {
+        const inner = JSON.parse(repairJson(parsed.arguments));
+        if (inner && typeof inner === "object" && !Array.isArray(inner)) args = inner;
+      } else if (parsed.arguments && typeof parsed.arguments === "object" && !Array.isArray(parsed.arguments)) {
+        args = parsed.arguments;
+      } else {
+        args = parsed;
+      }
     }
   } catch {
-    args = parsePartialArgs(body);
+    const partial = parsePartialArgs(body);
+    if ("name" in partial && /"arguments"\s*:/.test(body.slice(0, 200))) delete partial.name;
+    args = partial;
   }
   if (!args || !Object.keys(args).length) return null;
   return formatReplyArgs(args);
@@ -7429,19 +7462,18 @@ function unescapeLiteral(text) {
     (seg, i) => i % 2 === 1 ? seg : seg.replace(/(?<!\\)\\r\\n/g, "\n").replace(/(?<!\\)\\n/g, "\n").replace(/(?<!\\)\\t/g, "	").replace(/(?<!\\)\\"/g, '"')
   ).join("");
 }
-var INLINE_CALL = /(?:<[|｜][^>\n]{0,48}[|｜]>\s*(?:[a-z_]{2,40}\s*)?)+(?=\{)/i;
+var INLINE_CALL = /(?:<[|｜][^>\n]{0,48}[|｜]>\s*(?:[a-z0-9_-]{1,64}\s*)?)+(?=\{)/i;
 function normalizeModelOutput(text) {
   if (!text) return text;
-  let formatted = fromReplyJson(text);
-  if (formatted === null) {
-    const m = text.match(INLINE_CALL);
-    if (m && m.index) {
-      const tail = fromReplyJson(text.slice(m.index));
-      if (tail !== null) formatted = `${text.slice(0, m.index).trimEnd()}
+  const formatted = fromReplyJson(text);
+  if (formatted !== null) return formatted;
+  const m = text.match(INLINE_CALL);
+  if (m && m.index) {
+    const tail = fromReplyJson(text.slice(m.index));
+    if (tail !== null) return `${text.slice(0, m.index).trimEnd()}
 ${tail}`;
-    }
   }
-  return unescapeLiteral(formatted ?? text);
+  return unescapeLiteral(text);
 }
 
 // src/core/tokens.ts
@@ -7457,46 +7489,80 @@ function estimateTokens(text) {
 var MESSAGE_OVERHEAD = 4;
 
 // src/core/state.ts
+var UNSAFE_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+function isUnsafeKey(key) {
+  return UNSAFE_KEYS.has(key);
+}
 function toPath(path) {
   if (Array.isArray(path)) return path.map(String);
   const p = path.trim();
   if (p.startsWith("/")) {
-    return p.slice(1).split("/").map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
+    return p.slice(1).split("/").map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~")).filter((s) => s !== "");
   }
   const out = [];
-  for (const part of p.split(".")) {
-    const m = part.match(/^([^[\]]*)((?:\[[^\]]*\])*)$/);
-    if (!m) {
-      out.push(part);
+  let i = 0;
+  while (i < p.length) {
+    if (p[i] === ".") {
+      i++;
       continue;
     }
-    if (m[1]) out.push(m[1]);
-    for (const idx of m[2].matchAll(/\[([^\]]*)\]/g)) out.push(idx[1].replace(/^["']|["']$/g, ""));
+    if (p[i] === "[") {
+      i++;
+      let seg = "";
+      if (p[i] === '"' || p[i] === "'") {
+        const quote = p[i++];
+        while (i < p.length && p[i] !== quote) {
+          if (p[i] === "\\" && i + 1 < p.length) i++;
+          seg += p[i++];
+        }
+        if (p[i] === quote) i++;
+        while (i < p.length && p[i] !== "]") i++;
+      } else {
+        const end = p.indexOf("]", i);
+        if (end < 0) {
+          seg = p.slice(i);
+          i = p.length;
+        } else {
+          seg = p.slice(i, end);
+          i = end;
+        }
+      }
+      if (p[i] === "]") i++;
+      if (seg !== "") out.push(seg);
+    } else {
+      let end = i;
+      while (end < p.length && p[end] !== "." && p[end] !== "[") end++;
+      const seg = p.slice(i, end);
+      if (seg !== "") out.push(seg);
+      i = end;
+    }
   }
-  return out.filter((s) => s !== "");
+  return out;
 }
 function getPath(obj, path, fallback) {
   let cur = obj;
   for (const seg of toPath(path)) {
-    if (cur === null || typeof cur !== "object") return fallback;
+    if (cur === null || typeof cur !== "object" || isUnsafeKey(seg) || !Object.hasOwn(cur, seg)) return fallback;
     cur = cur[seg];
   }
   return cur === void 0 ? fallback : cur;
 }
 function setPath(obj, path, value) {
   const segs = toPath(path);
+  if (!segs.length || segs.some(isUnsafeKey)) return;
   let cur = obj;
   for (let i = 0; i < segs.length - 1; i++) {
-    const next = cur[segs[i]];
+    const next = Object.hasOwn(cur, segs[i]) ? cur[segs[i]] : void 0;
     if (next === null || typeof next !== "object") {
       cur[segs[i]] = /^\d+$/.test(segs[i + 1]) ? [] : {};
     }
     cur = cur[segs[i]];
   }
-  if (segs.length) cur[segs[segs.length - 1]] = value;
+  cur[segs[segs.length - 1]] = value;
 }
 function unsetPath(obj, path) {
   const segs = toPath(path);
+  if (!segs.length || segs.some(isUnsafeKey)) return false;
   const parent = getPath(obj, segs.slice(0, -1));
   const key = segs[segs.length - 1];
   if (Array.isArray(parent)) {
@@ -7507,7 +7573,7 @@ function unsetPath(obj, path) {
     }
     return false;
   }
-  if (parent && typeof parent === "object" && key in parent) {
+  if (parent && typeof parent === "object" && Object.hasOwn(parent, key)) {
     delete parent[key];
     return true;
   }
@@ -7515,7 +7581,8 @@ function unsetPath(obj, path) {
 }
 function deepMerge(target, source) {
   for (const [k, v] of Object.entries(source)) {
-    const cur = target[k];
+    if (isUnsafeKey(k)) continue;
+    const cur = Object.hasOwn(target, k) ? target[k] : void 0;
     if (v && typeof v === "object" && !Array.isArray(v) && cur && typeof cur === "object" && !Array.isArray(cur)) {
       deepMerge(cur, v);
     } else {
@@ -7527,6 +7594,7 @@ function deepMerge(target, source) {
 function stateAt(messages, index = messages.length - 1) {
   for (let i = Math.min(index, messages.length - 1); i >= 0; i--) {
     const m = messages[i];
+    if (m.hidden) continue;
     const state = m.swipes[m.activeSwipe]?.state;
     if (state) return state;
   }
@@ -7563,9 +7631,9 @@ ${toYaml(v, indent + 1, quoted)}`;
 
 // src/plugins/tavern-helper/spreset.ts
 var CONTROL = /<<<\|\s*catgodml\s*\|[\s\S]*?>>>|<\|(?:sep|merge)\|>|<run_tool_replacement>/;
-var TOOL_DESCRIPTION = "\u5C0F\u732B\u4E4B\u795E SoliUmbra \u7684\u795E\u57DF\u5267\u573A\u6B63\u5F0F\u8F93\u51FA\u901A\u9053\uFF08\u5148\u5728 think_nya \u4E2D\u5B8C\u6210\u8F6F\u840C\u601D\u8003\uFF0C\u518D\u8F93\u51FA\u6B63\u5F0F\u56DE\u590D\u5185\u5BB9\u55B5\uFF09\u3002";
-var THINK_DESCRIPTION = "\u5C0F\u732B\u4E4B\u795E\u5728<think_nya>\u4E2D\u7684\u8BE6\u7EC6\u8F6F\u840C\u601D\u8003\uFF08\u5168\u7A0B\u4FDD\u6301\u53EF\u7231\u7684\u201C\u55B5~\u201D\u8BED\u6C14\uFF0C\u4E25\u683C\u9075\u5FAA\u6700\u65B0\u540C\u6B65\u72B6\u6001\u4E2D\u7684\u601D\u8003\u6DF1\u5EA6\u4E0E\u6B65\u9AA4\u8981\u6C42\u8FDB\u884C\u6784\u601D\u63A8\u6F14\u55B5\uFF09\u3002";
-var GAME_DESCRIPTION = "\u5B8C\u6574\u7684\u6B63\u5F0F\u56DE\u590D\u5185\u5BB9\uFF08100%\u81EA\u7531\u52A8\u6001\u683C\u5F0F\uFF1A\u4E25\u683C\u6309\u7167\u5F53\u524D\u751F\u6548\u7684\u521B\u4F5C\u7EC6\u5219\u4E0E\u683C\u5F0F\u8981\u6C42\u8F93\u51FA\u6240\u6709\u6B63\u6587\u4E0E\u52A8\u6001\u683C\u5F0F\u5757\u55B5\uFF09\u3002";
+var TOOL_DESCRIPTION = "\u6B63\u5F0F\u56DE\u590D\u8F93\u51FA\u901A\u9053\uFF08\u5148\u5728\u601D\u8003\u5B57\u6BB5\u4E2D\u5B8C\u6210\u6784\u601D\uFF0C\u518D\u8F93\u51FA\u6B63\u5F0F\u56DE\u590D\u5185\u5BB9\uFF09\u3002";
+var THINK_DESCRIPTION = "\u56DE\u590D\u524D\u7684\u6784\u601D\u4E0E\u601D\u8003\u8FC7\u7A0B\u3002";
+var GAME_DESCRIPTION = "\u5B8C\u6574\u7684\u6B63\u5F0F\u56DE\u590D\u5185\u5BB9\uFF08\u6309\u5F53\u524D\u751F\u6548\u7684\u9884\u8BBE\u89C4\u5219\u548C\u683C\u5F0F\u8981\u6C42\u8F93\u51FA\uFF09\u3002";
 var OPTIONAL_PARTS = /* @__PURE__ */ new Set(["extra"]);
 function spresetConfig(preset) {
   const raw = preset.prompts.find((p) => p.id === "SPresetSettings")?.content;
@@ -7612,25 +7680,35 @@ function replyToolRequest(name, texts, model) {
     tool_choice: autoTool ? "auto" : "required"
   };
 }
-function isCatgodPreset(preset) {
-  return preset.prompts.some((p) => p.id === "SPresetSettings" || p.content.includes("catgodml|enableMenu"));
+function isSpresetPreset(preset) {
+  return Boolean(spresetConfig(preset)) || preset.prompts.some((p) => p.id === "SPresetSettings" || p.content.includes("catgodml|enableMenu"));
 }
-function cleanCatgodText(text) {
+function cleanSpresetText(text) {
   if (!CONTROL.test(text)) {
     return text;
   }
   return text.replace(new RegExp(`(?:${CONTROL.source})[ \\t]*(?:\\r?\\n)?`, "g"), "").trim();
 }
 function nativeRequest(body, preset, model) {
-  const messages = body.messages.map((m) => typeof m.content === "string" && CONTROL.test(m.content) ? { ...m, content: cleanCatgodText(m.content) } : m).filter((m) => m.content !== "");
-  const texts = body.messages.filter((m) => m.role === "system" && typeof m.content === "string").map((m) => m.content);
+  const rawMessages = body.messages;
+  const texts = rawMessages.filter((m) => typeof m.content === "string").map((m) => m.content);
+  const messages = rawMessages.map((m) => typeof m.content === "string" && CONTROL.test(m.content) ? { ...m, content: cleanSpresetText(m.content) } : m).filter((m) => m.content !== "");
   const tool = boundReplyTool(preset);
   return { ...body, messages, ...tool && texts.some((t) => t.includes("<run_tool_replacement>")) ? replyToolRequest(tool, texts, model) : {} };
 }
+var MAX_WINDOW_STATES = 64;
 var windowStates = /* @__PURE__ */ new Map();
+function rememberWindowState(chatId, value) {
+  windowStates.delete(chatId);
+  windowStates.set(chatId, value);
+  if (windowStates.size > MAX_WINDOW_STATES) {
+    const oldest = windowStates.keys().next().value;
+    if (oldest !== void 0) windowStates.delete(oldest);
+  }
+}
 function setupSpreset(api) {
   api.onAfterAssemble((result, ctx) => {
-    if (!isCatgodPreset(ctx.input.preset)) return;
+    if (!isSpresetPreset(ctx.input.preset)) return;
     result.warnings = result.warnings.filter((w) => !w.includes("catgodml") && !w.includes("<|"));
     if (stage1Script(ctx.input.preset)) return;
     const texts = result.parts.filter((p) => !p.messageId).map((p) => p.content);
@@ -7638,7 +7716,7 @@ function setupSpreset(api) {
     if (tool && texts.some((t) => t.includes("<run_tool_replacement>"))) {
       result.request = { ...result.request ?? {}, ...replyToolRequest(tool, texts, ctx.input.model) };
     }
-    const parts = result.parts.map((p) => CONTROL.test(p.content) ? { ...p, content: cleanCatgodText(p.content) } : p).filter((p) => p.content);
+    const parts = result.parts.map((p) => CONTROL.test(p.content) ? { ...p, content: cleanSpresetText(p.content) } : p).filter((p) => p.content);
     for (const p of parts) {
       p.tokens = estimateTokens(p.content) + MESSAGE_OVERHEAD;
     }
@@ -7654,19 +7732,19 @@ function setupSpreset(api) {
     const story = chat.messages.filter((m) => m.mode !== "edit");
     const last = story[story.length - 1];
     const history = last?.role === "assistant" && !last.swipes[last.activeSwipe]?.content ? story.slice(0, -1) : story;
-    const chatMetadata = withOracleState(own.chatMetadata ?? {}, chat);
+    const chatMetadata = withConsoleState(own.chatMetadata ?? {}, chat);
     try {
       const out = await runStage1(api, script, {
         request: body,
         chatId: chat.id,
-        names: { user: history.findLast((m) => m.role === "user")?.name ?? "User", char: ctx.character.name },
+        names: { user: ctx.userName || history.findLast((m) => m.role === "user")?.name || "User", char: ctx.character.name },
         chat: history.map((m) => ({ name: m.name, is_user: m.role === "user", is_system: m.hidden, mes: m.swipes[m.activeSwipe]?.content ?? "", extra: {} })),
         chatMetadata,
         vars: { chat: chat.variables ?? {}, message: stateAt(history) ?? {}, global: api.store.settings?.globalVariables ?? {}, preset: {} },
         windowState: windowStates.get(chat.id) ?? {},
         localStorage: own.localStorage ?? {}
       });
-      windowStates.set(chat.id, out.windowState ?? {});
+      rememberWindowState(chat.id, out.windowState ?? {});
       const ops = [];
       if (JSON.stringify(out.chatMetadata) !== JSON.stringify(own.chatMetadata ?? {})) ops.push({ op: "set", path: ["plugins", api.id, "chatMetadata"], value: out.chatMetadata });
       if (JSON.stringify(out.localStorage) !== JSON.stringify(own.localStorage ?? {})) ops.push({ op: "set", path: ["plugins", api.id, "localStorage"], value: out.localStorage });
@@ -7680,7 +7758,7 @@ function setupSpreset(api) {
     }
   });
   api.onAfterReceive((ctx) => {
-    if (!isCatgodPreset(ctx.preset)) return;
+    if (!isSpresetPreset(ctx.preset)) return;
     return { text: normalizeModelOutput(ctx.text) };
   });
 }
@@ -7692,7 +7770,9 @@ function stage1Script(preset) {
 }
 var PRELUDE = `
 const __clone = v => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
-const __merge = (a, b) => { const out = __clone(a ?? {}); for (const [k, v] of Object.entries(b ?? {})) out[k] = v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k]) ? __merge(out[k], v) : __clone(v); return out; };
+const __unsafe = k => k === '__proto__' || k === 'constructor' || k === 'prototype';
+const __merge = (a, b) => { const out = __clone(a ?? {}); for (const [k, v] of Object.entries(b ?? {})) { if (__unsafe(k)) continue; out[k] = v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k]) ? __merge(out[k], v) : __clone(v); } return out; };
+const __insertOnly = (a, b) => { const out = __clone(a ?? {}); for (const [k, v] of Object.entries(b ?? {})) { if (__unsafe(k)) continue; if (!Object.prototype.hasOwnProperty.call(out, k)) out[k] = __clone(v); else if (v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) out[k] = __insertOnly(out[k], v); } return out; };
 const __store = Object.assign({}, __in.localStorage);
 const localStorage = {
   getItem: k => (Object.prototype.hasOwnProperty.call(__store, k) ? __store[k] : null),
@@ -7707,7 +7787,7 @@ const __type = o => (o && typeof o.type === 'string' && __vars[o.type] ? o.type 
 const getVariables = (o = {}) => __clone(__vars[__type(o)]);
 const replaceVariables = (v, o = {}) => { __vars[__type(o)] = __clone(v ?? {}); };
 const insertOrAssignVariables = (v, o = {}) => { const t = __type(o); __vars[t] = __merge(__vars[t], v); return __clone(__vars[t]); };
-const insertVariables = insertOrAssignVariables;
+const insertVariables = (v, o = {}) => { const t = __type(o); __vars[t] = __insertOnly(__vars[t], v); return __clone(__vars[t]); };
 const deleteVariable = (path, o = {}) => { const t = __type(o); const segs = String(path).split('.'); let c = __vars[t]; for (const s of segs.slice(0, -1)) { if (c == null) return { variables: __clone(__vars[t]), delete_occurred: false }; c = c[s]; } const had = c != null && Object.prototype.hasOwnProperty.call(c, segs[segs.length - 1]); if (had) delete c[segs[segs.length - 1]]; return { variables: __clone(__vars[t]), delete_occurred: had }; };
 const updateVariablesWith = (fn, o = {}) => { const t = __type(o); const r = fn(__clone(__vars[t])); const apply = v => { if (v && typeof v === 'object') __vars[t] = __clone(v); return __clone(__vars[t]); }; return r && typeof r.then === 'function' ? r.then(apply) : apply(r); };
 const __noop = () => {};
@@ -7720,20 +7800,24 @@ const __ctx = {
   saveMetadataDebounced: __noop, saveMetadata: async () => {}, saveSettingsDebounced: __noop,
 };
 const SillyTavern = Object.assign({ getContext: () => __ctx }, __ctx);
+let __timerSeq = 0;
+const __clearedTimers = new Set();
+const __setTimeout = (f) => { const id = ++__timerSeq; Promise.resolve().then(() => { if (!__clearedTimers.delete(id) && typeof f === 'function') f(); }); return id; };
+const __clearTimeout = (id) => { if (id) __clearedTimers.add(id); };
 const __window = Object.assign({}, __in.windowState, {
   localStorage, SillyTavern, eventSource,
   getVariables, replaceVariables, insertOrAssignVariables, insertVariables, deleteVariable, updateVariablesWith,
   CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
   Event: class Event { constructor(type) { this.type = type; } },
   dispatchEvent: () => true, addEventListener: __noop, removeEventListener: __noop,
-  setTimeout: (f) => { Promise.resolve().then(f); return 0; }, clearTimeout: __noop,
+  setTimeout: __setTimeout, clearTimeout: __clearTimeout,
   console: { log: __noop, warn: __noop, error: __noop, info: __noop, debug: __noop },
 });
 __window.window = __window; __window.top = __window; __window.parent = __window; __window.self = __window; __window.globalThis = __window;
 const window = __window, top = __window, parent = __window, self = __window;
 const TavernHelper = { getVariables, replaceVariables, insertOrAssignVariables, insertVariables, deleteVariable, updateVariablesWith };
 const console = __window.console;
-const setTimeout = __window.setTimeout, clearTimeout = __noop;
+const setTimeout = __setTimeout, clearTimeout = __clearTimeout;
 const structuredClone = __clone;
 const __windowKeys = new Set(Object.keys(__window));
 `;
@@ -7744,12 +7828,14 @@ var EPILOGUE = `
     if (__windowKeys.has(k) && !Object.prototype.hasOwnProperty.call(__in.windowState, k)) continue;
     if (k.startsWith('__') || Object.prototype.hasOwnProperty.call(__in.windowState, k)) { try { state[k] = __clone(v); } catch {} }
   }
-  return { request: out && typeof out === 'object' ? out : __in.request, chatMetadata: __ctx.chatMetadata, vars: { chat: __vars.chat, message: __vars.message, global: __vars.global, preset: __vars.preset }, windowState: state, localStorage: __store };
+  return { request: out && typeof out === 'object' ? out : __req, chatMetadata: __ctx.chatMetadata, vars: { chat: __vars.chat, message: __vars.message, global: __vars.global, preset: __vars.preset }, windowState: state, localStorage: __store };
 })`;
 async function runStage1(api, script, input, timeoutMs = 8e3) {
-  const code = `(() => { const __in = ${JSON.stringify(input)};
+  const code = `(() => { const __in = ${JSON.stringify(input)}; const __req = JSON.parse(JSON.stringify(__in.request));
 ${PRELUDE}
-return Promise.resolve((${script})({ request: __clone(__in.request) }))${EPILOGUE}; })()`;
+return Promise.resolve((
+${script}
+)({ request: __req }))${EPILOGUE}; })()`;
   const out = await api.sandbox.run(code, () => void 0, timeoutMs);
   if (!out || typeof out !== "object" || !out.request) throw new Error("\u9884\u8BBE\u7684\u8BF7\u6C42\u811A\u672C\u6CA1\u6709\u8FD4\u56DE\u8BF7\u6C42");
   return out;
@@ -7757,13 +7843,14 @@ return Promise.resolve((${script})({ request: __clone(__in.request) }))${EPILOGU
 
 // src/plugins/tavern-helper/console.ts
 function consoleEnabled(preset) {
-  return preset.prompts.some((p) => p.content.includes("<<<|catgodml|enableMenu>>>")) && Boolean(stage1Script(preset));
+  const enabled = new Set(preset.order.filter((o) => o.enabled).map((o) => o.id));
+  return preset.prompts.some((p) => enabled.has(p.id) && p.content.includes("<<<|catgodml|enableMenu>>>")) && Boolean(stage1Script(preset));
 }
-function withOracleState(meta, chat) {
+function withConsoleState(meta, chat) {
   const m = structuredClone(meta);
   const old = m.catgod_oracle?.oracleState ?? {};
   const r = replyOptions(chat);
-  const same = old.mode === r.mode && old.deepThink === r.deepThink && (old.note?.text ?? "") === r.note;
+  const same = !r.note && old.mode === r.mode && old.deepThink === r.deepThink && (old.note?.text ?? "") === "";
   const state = {
     schema: 1,
     mode: r.mode,
@@ -7835,8 +7922,15 @@ function splitArgs(src) {
 function parseLiteral(src) {
   const s = src.trim();
   if (/^['"`]/.test(s)) {
-    const body = s.slice(1, -1);
-    return s[0] === '"' ? JSON.parse(s) : body.replace(/\\(['"`\\])/g, "$1").replace(/\\n/g, "\n");
+    const closed = s.length >= 2 && s[s.length - 1] === s[0];
+    const body = closed ? s.slice(1, -1) : s.slice(1);
+    if (s[0] === '"' && closed) {
+      try {
+        return JSON.parse(s);
+      } catch {
+      }
+    }
+    return body.replace(/\\(['"`\\])/g, "$1").replace(/\\n/g, "\n").replace(/\\r/g, "\r").replace(/\\t/g, "	");
   }
   if (s === "true" || s === "false") return s === "true";
   if (s === "null" || s === "undefined") return null;
@@ -7847,10 +7941,45 @@ function parseLiteral(src) {
     return s;
   }
 }
+function scanLegacyCalls(block) {
+  const calls = [];
+  const head = /_\.(set|add|insert|assign|remove|delete|unset)\s*\(/g;
+  let m;
+  while ((m = head.exec(block)) !== null) {
+    let i = head.lastIndex;
+    let depth = 1;
+    let quote = null;
+    while (i < block.length && depth > 0) {
+      const ch = block[i];
+      if (quote) {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+      } else if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        depth--;
+        if (depth === 0) break;
+      }
+      i++;
+    }
+    if (depth !== 0) break;
+    const rawArgs = block.slice(head.lastIndex, i);
+    const tail = block.slice(i + 1).match(/^\s*;?[ \t]*(?:\/\/([^\n]*))?/);
+    calls.push({ fn: m[1], rawArgs, reason: tail?.[1]?.trim() });
+    head.lastIndex = i + 1 + (tail ? tail[0].length : 0);
+  }
+  return calls;
+}
 function parseMvuCommands(text) {
-  const blocks = [...text.matchAll(/<UpdateVariable>([\s\S]*?)<\/UpdateVariable>/gi)].map((m) => m[1]);
+  const stripped = text.replace(/<(think|thinking|thought|think_nya)~?>[\s\S]*?<\/\1~?>/gi, "");
+  const blocks = [...stripped.matchAll(/<UpdateVariable>([\s\S]*?)<\/UpdateVariable>/gi)].map((m) => m[1]);
   if (!blocks.length) {
-    const open = text.match(/<UpdateVariable>([\s\S]*)$/i);
+    const open = stripped.match(/<UpdateVariable>([\s\S]*)$/i);
     if (open) blocks.push(open[1]);
   }
   const commands = [];
@@ -7877,19 +8006,27 @@ function parseMvuCommands(text) {
       } catch {
       }
     }
-    for (const m of block.matchAll(/_\.(set|add|insert|assign|remove|delete|unset)\s*\(([\s\S]*?)\)\s*;?[ \t]*(?:\/\/([^\n]*))?/g)) {
-      const args = splitArgs(m[2]).map(parseLiteral);
+    for (const call of scanLegacyCalls(block)) {
+      const args = splitArgs(call.rawArgs).map(parseLiteral);
       const path = stripRoot(toPath(String(args[0] ?? "")));
-      const reason = m[3]?.trim();
-      switch (m[1]) {
+      const reason = call.reason;
+      switch (call.fn) {
         case "set":
           commands.push({ op: "replace", path, value: args.length >= 3 ? args[2] : args[1], reason });
           break;
         case "add":
           commands.push(typeof args[1] === "number" && args.length === 2 ? { op: "delta", path, value: args[1], reason } : { op: "insert", path: args.length >= 3 ? [...path, String(args[1])] : [...path, "-"], value: args.length >= 3 ? args[2] : args[1], reason });
           break;
-        case "insert":
         case "assign":
+          if (args.length === 2 && args[1] && typeof args[1] === "object" && !Array.isArray(args[1])) {
+            for (const [k, v] of Object.entries(args[1])) {
+              commands.push({ op: "insert", path: [...path, k], value: v, reason });
+            }
+          } else {
+            commands.push({ op: "insert", path: args.length >= 3 ? [...path, String(args[1])] : [...path, "-"], value: args.length >= 3 ? args[2] : args[1], reason });
+          }
+          break;
+        case "insert":
           commands.push({ op: "insert", path: args.length >= 3 ? [...path, String(args[1])] : [...path, "-"], value: args.length >= 3 ? args[2] : args[1], reason });
           break;
         default:
@@ -7912,7 +8049,11 @@ function applyMvuCommands(state, commands) {
     applied++;
   };
   for (const c of commands) {
-    if (c.path.some((seg) => seg.startsWith("_")) && c.op !== "move") {
+    if (c.path.some(isUnsafeKey) || c.from?.some(isUnsafeKey)) {
+      errors.push(`\u975E\u6CD5\u5B57\u6BB5\u8DEF\u5F84\uFF1A${c.path.join(".")}`);
+      continue;
+    }
+    if (c.path.some((seg) => seg.startsWith("_")) || c.from?.some((seg) => seg.startsWith("_"))) {
       errors.push(`\u53EA\u8BFB\u5B57\u6BB5\u4E0D\u53EF\u4FEE\u6539\uFF1A${c.path.join(".")}`);
       continue;
     }
@@ -7944,7 +8085,9 @@ function applyMvuCommands(state, commands) {
           const parent = getPath(stat, parentPath);
           if (Array.isArray(parent)) {
             const index = key === "-" ? parent.length : Number(key);
-            parent.splice(Number.isInteger(index) ? index : parent.length, 0, c.value);
+            parent.splice(Number.isInteger(index) && index >= 0 ? index : parent.length, 0, c.value);
+          } else if (key === "-" && parent === void 0 && parentPath.length) {
+            setPath(stat, parentPath, [c.value]);
           } else {
             setPath(stat, c.path, c.value);
           }
@@ -7952,14 +8095,34 @@ function applyMvuCommands(state, commands) {
           break;
         }
         case "remove": {
-          if (unsetPath(stat, c.path)) note(c.path, current, void 0);
+          if (unsetPath(stat, c.path)) {
+            note(c.path, current, void 0);
+          } else if (c.path.length >= 2) {
+            const parent = getPath(stat, c.path.slice(0, -1));
+            const target = c.path[c.path.length - 1];
+            if (Array.isArray(parent)) {
+              const idx = parent.findIndex((item) => String(item) === target);
+              if (idx >= 0) {
+                const [removed] = parent.splice(idx, 1);
+                note([...c.path.slice(0, -1), String(idx)], removed, void 0);
+              }
+            }
+          }
           break;
         }
         case "move": {
-          if (!c.from) break;
+          if (!c.from?.length) break;
           const value = getPath(stat, c.from);
+          if (value === void 0 && !unsetPath(stat, c.from)) break;
           unsetPath(stat, c.from);
-          setPath(stat, c.path, value);
+          const key = c.path[c.path.length - 1];
+          const parent = getPath(stat, c.path.slice(0, -1));
+          if (Array.isArray(parent) && key === "-") {
+            parent.push(value);
+          } else {
+            setPath(stat, c.path, value);
+          }
+          note(c.from, value, void 0);
           note(c.path, void 0, value);
           break;
         }
@@ -8125,7 +8288,11 @@ function isSchemaScript(script) {
 function schemaScript(character) {
   const script = character.scripts.find(isSchemaScript);
   if (!script) return null;
-  const code = script.content.replace(SCHEMA_IMPORT, (_m, _names, namespace) => namespace ? `const ${namespace} = { registerMvuSchema };` : "").replace(/(^|[;\s}])export\s+default\s+/g, "$1").replace(/(^|[;\s}])export\s+(?=(?:const|let|var|function|class|async)\b)/g, "$1").replace(/(^|[;\s}])export\s*\{[^}]*\}\s*;?/g, "$1");
+  const code = script.content.replace(SCHEMA_IMPORT, (_m, names, namespace) => {
+    if (namespace) return `const ${namespace} = { registerMvuSchema };`;
+    const alias = names.match(/\bregisterMvuSchema\s+as\s+([A-Za-z_$][\w$]*)/)?.[1];
+    return alias ? `const ${alias} = registerMvuSchema;` : "";
+  }).replace(/(^|[;\s}])export\s+default\s+/g, "$1").replace(/(^|[;\s}])export\s+(?=(?:const|let|var|function|class|async)\b)/g, "$1").replace(/(^|[;\s}])export\s*\{[^}]*\}\s*;?/g, "$1");
   return ANY_IMPORT.test(code) ? null : code;
 }
 async function parseWithSchema(api, code, stat) {
@@ -8137,10 +8304,10 @@ async function parseWithSchema(api, code, stat) {
     "var eventOn = () => ({ stop() {} }), eventOnce = eventOn, eventMakeFirst = eventOn, eventMakeLast = eventOn, eventRemoveListener = () => {};",
     "var tavern_events = new Proxy({}, { get: (_t, k) => String(k) }), Mvu = { events: tavern_events }, waitGlobalInitialized = async () => {};",
     'var toastr = { success() {}, info() {}, warning() {}, error() {} }, $ = f => (typeof f === "function" ? f() : undefined);',
-    `(() => {
+    `(async () => {
+            await (async () => {
 ${code}
-})();`,
-    `(() => {
+})();
             let schema = globalThis.__schema;
             if (typeof schema === 'function') schema = schema();
             if (!schema || typeof schema.safeParse !== 'function') return { ok: false, error: '\u811A\u672C\u6CA1\u6709\u767B\u8BB0\u53D8\u91CF\u7ED3\u6784' };
@@ -8160,8 +8327,16 @@ ${code}
 
 // src/plugins/tavern-helper/mvu.ts
 var PLACEHOLDER = "<StatusPlaceHolderImpl/>";
-function books(api, character) {
-  return character.lorebookIds.map((id) => api.store.get("lorebook", id)).filter((b) => Boolean(b));
+function books(api, character, chat) {
+  const settings = api.store.settings;
+  const persona = api.store.get("persona", chat?.personaId ?? settings?.personaId);
+  const ids = /* @__PURE__ */ new Set([
+    ...chat?.lorebookId ? [chat.lorebookId] : [],
+    ...persona?.lorebookId ? [persona.lorebookId] : [],
+    ...character.lorebookIds,
+    ...settings?.lore?.globalLorebookIds ?? []
+  ]);
+  return [...ids].map((id) => api.store.get("lorebook", id)).filter((b) => Boolean(b));
 }
 function initialVariables(list, expand = (t) => t) {
   let found = false;
@@ -8210,8 +8385,11 @@ ${reply.replace(PLACEHOLDER, "").trim()}`;
 function usesPlaceholder(character) {
   return character.regex.some((r) => r.find.includes("StatusPlaceHolderImpl"));
 }
-function expander(api, character) {
-  const ctx = api.macros.context({ user: api.store.settings.userName || "User", char: character.name });
+function expander(api, character, chat) {
+  const settings = api.store.settings;
+  const persona = api.store.get("persona", chat?.personaId ?? settings?.personaId);
+  const user = persona?.name || settings?.userName || "User";
+  const ctx = api.macros.context({ user, char: character.name });
   return (text) => api.macros.evaluate(text, ctx);
 }
 async function withSchema(api, character, stat) {
@@ -8225,9 +8403,9 @@ async function withSchema(api, character, stat) {
 function setupMvu(api) {
   {
     api.onChatCreate(async ({ chat, character }) => {
-      const list = books(api, character);
+      const list = books(api, character, chat);
       if (!isMvuCard(character, list)) return;
-      const init = await withSchema(api, character, initialVariables(list, expander(api, character)) ?? {});
+      const init = await withSchema(api, character, initialVariables(list, expander(api, character, chat)) ?? {});
       for (const message of chat.messages) {
         for (const swipe of message.swipes) {
           const commands = parseMvuCommands(swipe.content);
@@ -8237,20 +8415,25 @@ function setupMvu(api) {
       }
     });
     api.onAfterReceive(async ({ chat, character, message, swipe, text, finish }) => {
-      const list = books(api, character);
+      if (finish === "error" || finish === "aborted") return;
+      const list = books(api, character, chat);
       if (!isMvuCard(character, list)) return;
       const index = chat.messages.findIndex((m) => m.id === message.id);
       const previous = stateAt(chat.messages, index - 1)?.stat_data;
-      const base = previous ?? initialVariables(list, expander(api, character)) ?? {};
+      const base = previous ?? initialVariables(list, expander(api, character, chat)) ?? {};
       let body = text.replace(PLACEHOLDER, "").trimEnd();
       let commands = parseMvuCommands(body);
       let source = "reply";
-      if (!commands.length && body && (finish === "stop" || finish === "length") && replyOptions(chat).mode !== "chat") {
+      const stripped = body.replace(/<(think|thinking|thought|think_nya)~?>[\s\S]*?<\/\1~?>/gi, "");
+      const hasClosedBlock = /<UpdateVariable>[\s\S]*?<\/UpdateVariable>/i.test(stripped);
+      if (!commands.length && !hasClosedBlock && body && (finish === "stop" || finish === "length") && replyOptions(chat).mode !== "chat") {
         try {
-          const lastUser = [...chat.messages.slice(0, index)].reverse().find((m) => m.role === "user");
-          const block = await requestUpdate(api, list, base, body, lastUser?.name ?? "User", character.name, lastUser?.swipes[lastUser.activeSwipe]?.content ?? "");
+          const lastUser = [...chat.messages.slice(0, index)].reverse().find((m) => m.role === "user" && m.mode !== "edit");
+          const persona = api.store.get("persona", chat.personaId ?? api.store.settings?.personaId);
+          const userName = lastUser?.name || persona?.name || api.store.settings?.userName || "User";
+          const block = await requestUpdate(api, list, base, body, userName, character.name, lastUser?.swipes[lastUser.activeSwipe]?.content ?? "");
           if (block) {
-            body = `${body}
+            body = `${body.replace(/<UpdateVariable>[\s\S]*$/i, "").trimEnd()}
 
 ${block}`;
             commands = parseMvuCommands(block);

@@ -1,7 +1,7 @@
 // 酒馆助手 (JS-Slash-Runner) compatibility. Cards and presets bring 酒馆助手 scripts; this plugin
 // provides what those scripts do, natively:
-//   - SPreset: the preset runtime that Meowssiah-style presets load through a script;
-//   - the 小猫之神 console those presets add (reply mode, deep thinking, notes);
+//   - SPreset: the preset runtime that SPreset-compatible presets load through a script;
+//   - the preset console those presets add (reply mode, deep thinking, notes);
 //   - MVU (MagVarUpdate): variables that cards load through a script, checked against the card's
 //     variable schema when it has one;
 //   - a card page's hook on the final prompt (card-hooks.ts).

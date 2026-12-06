@@ -1,5 +1,5 @@
-// SPreset support (part of the 酒馆助手 plugin) for presets driven by the SPreset / "Cat Oracle"
-// runtime (e.g. Meowssiah). In SillyTavern a 酒馆助手 script in the preset loads that runtime.
+// SPreset support (part of the 酒馆助手 plugin) for presets driven by the SPreset request-script
+// runtime. In SillyTavern a 酒馆助手 script in the preset loads that runtime.
 //
 // Those presets mark their entries with control macros (<<<|catgodml|…>>>, <|sep|>, <|merge|>,
 // <run_tool_replacement>) that their own runtime strips before sending, and they expect the model to
@@ -18,15 +18,15 @@ import type { Preset } from '../../core/types.ts';
 import type { Op } from '../../core/ops.ts';
 import { stateAt } from '../../core/state.ts';
 import type { PluginApi } from '../../server/plugins.ts';
-import { withOracleState } from './console.ts';
+import { withConsoleState } from './console.ts';
 import { runStage1, stage1Script } from './stage1.ts';
 
 const CONTROL = /<<<\|\s*catgodml\s*\|[\s\S]*?>>>|<\|(?:sep|merge)\|>|<run_tool_replacement>/;
 
-// Text from the preset's Stage 1 script (Meowssiah 2.1.7, theater mode), used only when that script fails.
-const TOOL_DESCRIPTION = '小猫之神 SoliUmbra 的神域剧场正式输出通道（先在 think_nya 中完成软萌思考，再输出正式回复内容喵）。';
-const THINK_DESCRIPTION = '小猫之神在<think_nya>中的详细软萌思考（全程保持可爱的“喵~”语气，严格遵循最新同步状态中的思考深度与步骤要求进行构思推演喵）。';
-const GAME_DESCRIPTION = '完整的正式回复内容（100%自由动态格式：严格按照当前生效的创作细则与格式要求输出所有正文与动态格式块喵）。';
+// Neutral fallback descriptions used only when a preset's Stage 1 request script is missing or fails.
+const TOOL_DESCRIPTION = '正式回复输出通道（先在思考字段中完成构思，再输出正式回复内容）。';
+const THINK_DESCRIPTION = '回复前的构思与思考过程。';
+const GAME_DESCRIPTION = '完整的正式回复内容（按当前生效的预设规则和格式要求输出）。';
 const OPTIONAL_PARTS = new Set(['extra']);
 
 /** The reply tool bound in the preset's SPreset configuration, if enabled. */
@@ -82,12 +82,12 @@ export function replyToolRequest(name: string, texts: string[], model: string): 
     };
 }
 
-export function isCatgodPreset(preset: Preset): boolean {
-    return preset.prompts.some(p => p.id === 'SPresetSettings' || p.content.includes('catgodml|enableMenu'));
+export function isSpresetPreset(preset: Preset): boolean {
+    return Boolean(spresetConfig(preset)) || preset.prompts.some(p => p.id === 'SPresetSettings' || p.content.includes('catgodml|enableMenu'));
 }
 
 /** Removes control markers (and the line break right after each); other text is left untouched. */
-export function cleanCatgodText(text: string): string {
+export function cleanSpresetText(text: string): string {
     if (!CONTROL.test(text)) {
         return text;
     }
@@ -96,19 +96,29 @@ export function cleanCatgodText(text: string): string {
 
 /** Strips control markers and attaches the bound reply tool: Hearth's own version of what Stage 1 does. */
 function nativeRequest(body: Record<string, unknown>, preset: Preset, model: string): Record<string, unknown> {
-    const messages = (body.messages as { role: string; content: unknown }[]).map(m => (typeof m.content === 'string' && CONTROL.test(m.content) ? { ...m, content: cleanCatgodText(m.content) } : m)).filter(m => m.content !== '');
-    const texts = (body.messages as { role: string; content: unknown }[]).filter(m => m.role === 'system' && typeof m.content === 'string').map(m => m.content as string);
+    const rawMessages = body.messages as { role: string; content: unknown }[];
+    const texts = rawMessages.filter(m => typeof m.content === 'string').map(m => m.content as string);
+    const messages = rawMessages.map(m => (typeof m.content === 'string' && CONTROL.test(m.content) ? { ...m, content: cleanSpresetText(m.content) } : m)).filter(m => m.content !== '');
     const tool = boundReplyTool(preset);
     return { ...body, messages, ...(tool && texts.some(t => t.includes('<run_tool_replacement>')) ? replyToolRequest(tool, texts, model) : {}) };
 }
 
-/** Values Stage 1 keeps on `window` between requests, per chat; like SillyTavern they last until restart. */
+/** Values Stage 1 keeps on `window` between requests, per chat (bounded LRU until restart). */
+const MAX_WINDOW_STATES = 64;
 const windowStates = new Map<string, Record<string, unknown>>();
+function rememberWindowState(chatId: string, value: Record<string, unknown>) {
+    windowStates.delete(chatId);
+    windowStates.set(chatId, value);
+    if (windowStates.size > MAX_WINDOW_STATES) {
+        const oldest = windowStates.keys().next().value;
+        if (oldest !== undefined) windowStates.delete(oldest);
+    }
+}
 
 /** What the preset's SPreset runtime does in SillyTavern, for the parts its configuration declares. */
 export function setupSpreset(api: PluginApi) {
     api.onAfterAssemble((result, ctx) => {
-        if (!isCatgodPreset(ctx.input.preset)) return;
+        if (!isSpresetPreset(ctx.input.preset)) return;
         result.warnings = result.warnings.filter(w => !w.includes('catgodml') && !w.includes('<|'));
         // With its own request script, the preset gets the messages as written (markers included),
         // exactly as SillyTavern hands them to it.
@@ -119,7 +129,7 @@ export function setupSpreset(api: PluginApi) {
             result.request = { ...(result.request ?? {}), ...replyToolRequest(tool, texts, ctx.input.model) };
         }
         const parts = result.parts
-            .map(p => (CONTROL.test(p.content) ? { ...p, content: cleanCatgodText(p.content) } : p))
+            .map(p => (CONTROL.test(p.content) ? { ...p, content: cleanSpresetText(p.content) } : p))
             .filter(p => p.content);
         for (const p of parts) {
             p.tokens = estimateTokens(p.content) + MESSAGE_OVERHEAD;
@@ -139,19 +149,19 @@ export function setupSpreset(api: PluginApi) {
         const last = story[story.length - 1];
         const history = last?.role === 'assistant' && !last.swipes[last.activeSwipe]?.content ? story.slice(0, -1) : story;
         // Hearth's reply switches reach the script as its console state.
-        const chatMetadata = withOracleState(own.chatMetadata ?? {}, chat);
+        const chatMetadata = withConsoleState(own.chatMetadata ?? {}, chat);
         try {
             const out = await runStage1(api, script, {
                 request: body,
                 chatId: chat.id,
-                names: { user: history.findLast(m => m.role === 'user')?.name ?? 'User', char: ctx.character.name },
+                names: { user: ctx.userName || history.findLast(m => m.role === 'user')?.name || 'User', char: ctx.character.name },
                 chat: history.map(m => ({ name: m.name, is_user: m.role === 'user', is_system: m.hidden, mes: m.swipes[m.activeSwipe]?.content ?? '', extra: {} })),
                 chatMetadata,
                 vars: { chat: chat.variables ?? {}, message: stateAt(history) ?? {}, global: api.store.settings?.globalVariables ?? {}, preset: {} },
                 windowState: windowStates.get(chat.id) ?? {},
                 localStorage: own.localStorage ?? {},
             });
-            windowStates.set(chat.id, out.windowState ?? {});
+            rememberWindowState(chat.id, out.windowState ?? {});
             const ops: Op[] = [];
             if (JSON.stringify(out.chatMetadata) !== JSON.stringify(own.chatMetadata ?? {})) ops.push({ op: 'set', path: ['plugins', api.id, 'chatMetadata'], value: out.chatMetadata });
             if (JSON.stringify(out.localStorage) !== JSON.stringify(own.localStorage ?? {})) ops.push({ op: 'set', path: ['plugins', api.id, 'localStorage'], value: out.localStorage });
@@ -166,7 +176,7 @@ export function setupSpreset(api: PluginApi) {
     });
 
     api.onAfterReceive(ctx => {
-        if (!isCatgodPreset(ctx.preset)) return;
+        if (!isSpresetPreset(ctx.preset)) return;
         return { text: normalizeModelOutput(ctx.text) };
     });
 }

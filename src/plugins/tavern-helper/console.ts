@@ -12,7 +12,7 @@ import type { Chat, Preset } from '../../core/types.ts';
 import type { PluginApi } from '../../server/plugins.ts';
 import { stage1Script } from './stage1.ts';
 
-export interface OracleState {
+export interface ConsoleState {
     schema: 1;
     mode: 'theater' | 'chat';
     chat: { autoReturn: boolean };
@@ -23,20 +23,22 @@ export interface OracleState {
     updatedAt: number;
 }
 
-/** The console appears only for presets that ask for it and can act on it. */
+/** The console appears only for presets that ask for it (via an enabled entry) and can act on it. */
 export function consoleEnabled(preset: Preset): boolean {
-    return preset.prompts.some(p => p.content.includes('<<<|catgodml|enableMenu>>>')) && Boolean(stage1Script(preset));
+    const enabled = new Set(preset.order.filter(o => o.enabled).map(o => o.id));
+    return preset.prompts.some(p => enabled.has(p.id) && p.content.includes('<<<|catgodml|enableMenu>>>')) && Boolean(stage1Script(preset));
 }
 
-type Meta = { catgod_oracle?: { oracleState?: Partial<OracleState> } & Record<string, unknown> } & Record<string, unknown>;
+type Meta = { catgod_oracle?: { oracleState?: Partial<ConsoleState> } & Record<string, unknown> } & Record<string, unknown>;
 
 /** The chat metadata the preset's script gets: its own data, with the console state taken from Hearth's switches. */
-export function withOracleState(meta: Record<string, unknown>, chat: Pick<Chat, 'reply'>): Record<string, unknown> {
+export function withConsoleState(meta: Record<string, unknown>, chat: Pick<Chat, 'reply'>): Record<string, unknown> {
     const m = structuredClone(meta) as Meta;
     const old = m.catgod_oracle?.oracleState ?? {};
     const r = replyOptions(chat);
-    const same = old.mode === r.mode && old.deepThink === r.deepThink && (old.note?.text ?? '') === r.note;
-    const state: OracleState = {
+    // A non-empty note is always treated as fresh because Hearth clears delivered notes after each turn.
+    const same = !r.note && old.mode === r.mode && old.deepThink === r.deepThink && (old.note?.text ?? '') === '';
+    const state: ConsoleState = {
         schema: 1,
         mode: r.mode,
         // Hearth returns to 剧场 after a 聊天 reply itself.

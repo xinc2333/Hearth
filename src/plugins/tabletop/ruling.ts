@@ -85,8 +85,8 @@ export function parseArgs(text: string): CheckArgs | null {
     for (const t of tries) {
         if (!t) continue;
         try {
-            const v = JSON.parse(t.trim());
-            if (isRecord(v)) return v as CheckArgs;
+            const v = JSON.parse(t.trim().replace(/^```(?:json)?\s*|\s*```$/g, ''));
+            if (isRecord(v) && Array.isArray(v.checks)) return v as CheckArgs;
         } catch {
             // next form
         }
@@ -126,9 +126,17 @@ export function effectiveValue(c: CharacterSheet | undefined, attribute: string,
 }
 
 /** The sheet entry for a name, registering an estimated stranger when the model gave a value. */
-function characterFor(state: TabletopState, added: Record<string, CharacterSheet>, name: string, attribute: string, estimate: number | null, userName: string): { key: string; sheet?: CharacterSheet } {
+function characterFor(state: TabletopState, added: Record<string, CharacterSheet>, name: string, attribute: string, estimate: number | null, userName: string): { key: string; sheet?: CharacterSheet; estimated?: boolean } {
     const key = resolveName(state, name, userName);
-    if (key) return { key, sheet: state.characters[key] };
+    if (key) {
+        const sheet = state.characters[key];
+        if (sheet.temporary && sheet.attributes[attribute] === undefined && estimate !== null && estimate > 0) {
+            sheet.attributes[attribute] = Math.round(estimate);
+            added[key] = sheet;
+            return { key, sheet, estimated: true };
+        }
+        return { key, sheet };
+    }
     const fresh = canonicalName(name, userName) || '无名';
     if (estimate !== null && estimate > 0) {
         const sheet = state.characters[fresh] ?? newCharacter();
@@ -136,7 +144,7 @@ function characterFor(state: TabletopState, added: Record<string, CharacterSheet
         sheet.attributes[attribute] ??= Math.round(estimate);
         state.characters[fresh] = sheet;
         added[fresh] = sheet;
-        return { key: fresh, sheet };
+        return { key: fresh, sheet, estimated: true };
     }
     return { key: fresh };
 }
@@ -149,8 +157,12 @@ export function resolveChecks(args: CheckArgs, state: TabletopState, userName: s
         const attribute = str(raw.attribute) || '敏捷';
         const action = str(raw.action) || '行动';
         const skill = str(raw.skill);
-        const actor = characterFor(state, added, str(raw.actor) || PROTAGONIST, attribute, num(raw.actor_value), userName);
-        const me = actor.sheet ? effectiveValue(actor.sheet, attribute, skill, null) : effectiveValue(undefined, attribute, '', num(raw.actor_value));
+        const actorEst = num(raw.actor_value);
+        const actor = characterFor(state, added, str(raw.actor) || PROTAGONIST, attribute, actorEst, userName);
+        // Estimated stranger values already reflect attribute × skill; do not halve with 未学 (×0.5).
+        const me = actor.sheet
+            ? effectiveValue(actor.sheet, attribute, actor.estimated ? '' : skill, actorEst)
+            : effectiveValue(undefined, attribute, '', actorEst);
         const mods = clampModifiers(Array.isArray(raw.modifiers) ? raw.modifiers.filter(isRecord).map(m => ({ reason: str(m.reason), factor: num(m.factor) ?? NaN })) : []);
         const value = me.value * mods.product;
         const steps = [...me.steps, ...mods.list.map(m => `${m.reason}×${fmt(m.factor)}`)];
@@ -160,8 +172,11 @@ export function resolveChecks(args: CheckArgs, state: TabletopState, userName: s
         const opp = isRecord(raw.opponent) ? raw.opponent : null;
         if (opp && str(opp.name)) {
             const oppAttr = str(opp.attribute) || attribute;
-            const who = characterFor(state, added, str(opp.name), oppAttr, num(opp.value), userName);
-            const them = who.sheet ? effectiveValue(who.sheet, oppAttr, str(opp.skill), null) : effectiveValue(undefined, oppAttr, '', num(opp.value));
+            const oppEst = num(opp.value);
+            const who = characterFor(state, added, str(opp.name), oppAttr, oppEst, userName);
+            const them = who.sheet
+                ? effectiveValue(who.sheet, oppAttr, who.estimated ? '' : str(opp.skill), oppEst)
+                : effectiveValue(undefined, oppAttr, '', oppEst);
             difficulty = them.value;
             target = { opponent: who.key, attribute: oppAttr, value: them.value, steps: them.steps };
         } else {
@@ -210,7 +225,7 @@ export async function runRuling(deps: RulingDeps): Promise<Ruling> {
         const res = await deps.send(body);
         const call = res.toolCalls.find(c => c.function?.name === CHECK_TOOL_NAME)
             ?? res.toolCalls.find(c => /"checks"/.test(c.function?.arguments ?? ''));
-        const args = call ? parseArgs(call.function?.arguments ?? '') : parseArgs(res.text);
+        const args = parseArgs(call?.function?.arguments || res.text);
         if (!args) {
             if (round === 1) throw new Error(res.toolCalls.length ? `模型调用了 ${res.toolCalls.map(c => c.function?.name).join('、')}，没有调用掷骰工具` : '模型没有调用掷骰工具');
             break;
@@ -222,12 +237,15 @@ export async function runRuling(deps: RulingDeps): Promise<Ruling> {
         if (args.done !== false || !results.length || round === deps.rules.maxRounds) break;
         // Hand the results back as the tool's answer and let the model add the checks that depended on them.
         const id = call?.id ?? `call_hearth_check_${round}`;
+        const toolName = call?.function?.name || CHECK_TOOL_NAME;
+        const baseIdx = checks.length - results.length;
+        const lines = results.map((c, i) => checkResultLine(c, baseIdx + i)).join('\n');
         const messages = [...(body.messages as unknown[])];
         messages.push(
             call ? { role: 'assistant', content: res.text || null, tool_calls: [{ ...call, id, type: 'function' }], ...('thoughtSignature' in call ? { thoughtSignature: call.thoughtSignature } : {}) } : { role: 'assistant', content: res.text },
             call
-                ? { role: 'tool', tool_call_id: id, name: CHECK_TOOL_NAME, content: `掷骰结果：\n${results.map((c, i) => checkResultLine(c, checks.length - results.length + i)).join('\n')}\n\n还有要看这些结果才能决定的检定，就继续调用 ${CHECK_TOOL_NAME}；没有了就让 checks 留空、done 填 true。` }
-                : { role: 'user', content: `掷骰结果：\n${results.map((c, i) => checkResultLine(c, i)).join('\n')}` },
+                ? { role: 'tool', tool_call_id: id, name: toolName, content: `掷骰结果：\n${lines}\n\n还有要看这些结果才能决定的检定，就继续调用 ${CHECK_TOOL_NAME}；没有了就让 checks 留空、done 填 true。` }
+                : { role: 'user', content: `掷骰结果：\n${lines}` },
         );
         body = { ...body, messages };
     }

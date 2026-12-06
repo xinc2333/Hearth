@@ -67,8 +67,7 @@ export function appendStep(body: Record<string, unknown>, step: StepText, label:
         const name = String(result.name ?? prev.call.function?.name ?? 'context');
         const x = extras(prev.message, prev.call);
         const id = `call_hearth_${label}`;
-        if (step.lead?.trim()) messages.push({ role: 'assistant', content: step.lead.trim(), ...x.message });
-        messages.push({ role: 'assistant', ...x.message, tool_calls: [{ id, type: 'function', function: { name, arguments: argsLike(prev.call, `hearth_${label}`) }, ...x.call }] });
+        messages.push({ role: 'assistant', content: step.lead?.trim() || null, ...x.message, tool_calls: [{ id, type: 'function', function: { name, arguments: argsLike(prev.call, `hearth_${label}`) }, ...x.call }] });
         messages.push({ role: 'tool', tool_call_id: id, name, content: step.content });
     } else {
         messages.push({ role: step.role ?? 'system', content: step.content });
@@ -98,7 +97,7 @@ export function appendReply(body: Record<string, unknown>, text: string): Record
         const field = keys.includes('game_content') ? 'game_content' : keys[0] ?? 'content';
         const x = extras(prev.message, prev.call);
         const id = 'call_hearth_reply';
-        messages.push({ role: 'assistant', ...x.message, tool_calls: [{ id, type: 'function', function: { name: tool, arguments: JSON.stringify({ [field]: text }) }, ...x.call }] });
+        messages.push({ role: 'assistant', content: null, ...x.message, tool_calls: [{ id, type: 'function', function: { name: tool, arguments: JSON.stringify({ [field]: text }) }, ...x.call }] });
         messages.push({ role: 'tool', tool_call_id: id, name: tool, content: JSON.stringify({ ok: true }) });
     } else {
         messages.push({ role: 'assistant', content: text });
@@ -109,7 +108,7 @@ export function appendReply(body: Record<string, unknown>, text: string): Record
 /** The reply's text without its thinking, as the conversation would carry it. */
 export function replyForHistory(text: string): string {
     return text
-        .replace(/<(think_nya|report_nya|think|thinking)~?>[\s\S]*?<\/\1~?>/gi, '')
+        .replace(/<(think_nya|report_nya|think|thinking|thought)~?>[\s\S]*?<\/\1~?>/gi, '')
         .replace(/<!--\s*<\/think>\s*-->/g, '')
         .trim();
 }
@@ -120,11 +119,12 @@ function withOurTools(body: Record<string, unknown>): Tool[] {
 
 /** A step that answers through one of 跑团's tools: the request's tools plus ours, that one forced. */
 export function forceTool(body: Record<string, unknown>, name: string): Record<string, unknown> {
+    const keepToolConfig = 'toolConfig' in body;
     return {
         ...body,
         tools: withOurTools(body),
         tool_choice: { type: 'function', function: { name } },
-        toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [name] } },
+        ...(keepToolConfig ? { toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [name] } } } : {}),
     };
 }
 
@@ -136,10 +136,11 @@ export function forceTool(body: Record<string, unknown>, name: string): Record<s
 export function replyTools(body: Record<string, unknown>): Record<string, unknown> {
     const tool = replyTool(body);
     if (!tool || !isToolConversation(body)) return body;
+    const keepToolConfig = 'toolConfig' in body;
     return {
         ...body,
         tools: withOurTools(body),
         tool_choice: { type: 'function', function: { name: tool } },
-        toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [tool] } },
+        ...(keepToolConfig ? { toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [tool] } } } : {}),
     };
 }

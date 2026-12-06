@@ -25,7 +25,11 @@ export function schemaScript(character: Character): string | null {
     const script = character.scripts.find(isSchemaScript);
     if (!script) return null;
     const code = script.content
-        .replace(SCHEMA_IMPORT, (_m, _names: string, namespace?: string) => (namespace ? `const ${namespace} = { registerMvuSchema };` : ''))
+        .replace(SCHEMA_IMPORT, (_m, names: string, namespace?: string) => {
+            if (namespace) return `const ${namespace} = { registerMvuSchema };`;
+            const alias = names.match(/\bregisterMvuSchema\s+as\s+([A-Za-z_$][\w$]*)/)?.[1];
+            return alias ? `const ${alias} = registerMvuSchema;` : '';
+        })
         // The script runs as a plain function body: its exports are just declarations.
         .replace(/(^|[;\s}])export\s+default\s+/g, '$1')
         .replace(/(^|[;\s}])export\s+(?=(?:const|let|var|function|class|async)\b)/g, '$1')
@@ -50,8 +54,8 @@ export async function parseWithSchema(api: Pick<PluginApi, 'sandbox'>, code: str
         'var eventOn = () => ({ stop() {} }), eventOnce = eventOn, eventMakeFirst = eventOn, eventMakeLast = eventOn, eventRemoveListener = () => {};',
         "var tavern_events = new Proxy({}, { get: (_t, k) => String(k) }), Mvu = { events: tavern_events }, waitGlobalInitialized = async () => {};",
         'var toastr = { success() {}, info() {}, warning() {}, error() {} }, $ = f => (typeof f === "function" ? f() : undefined);',
-        `(() => {\n${code}\n})();`,
-        `(() => {
+        `(async () => {
+            await (async () => {\n${code}\n})();
             let schema = globalThis.__schema;
             if (typeof schema === 'function') schema = schema();
             if (!schema || typeof schema.safeParse !== 'function') return { ok: false, error: '脚本没有登记变量结构' };

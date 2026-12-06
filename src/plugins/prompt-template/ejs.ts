@@ -15,6 +15,7 @@ export function compileEjs(src: string): string {
     let text = '';
     let inner = '';
     let mode: '' | 'code' | 'out' | 'comment' = '';
+    let openTok = '';
     let trim: '' | 'newline' | 'slurp' = '';
     const flush = () => {
         if (text) code += `__append(${JSON.stringify(text)});\n`;
@@ -23,11 +24,13 @@ export function compileEjs(src: string): string {
     for (const tok of tokens) {
         if (!tok) continue;
         if (!mode) {
-            if (tok === '<%%') { text += '<%'; continue; }
-            if (tok === '%%>') { text += '%>'; continue; }
+            if (tok === '<%%') { trim = ''; text += '<%'; continue; }
+            if (tok === '%%>') { trim = ''; text += '%>'; continue; }
             if (tok.startsWith('<%')) {
+                trim = '';
                 if (tok === '<%_') text = text.replace(/[ \t]*$/, '');
                 flush();
+                openTok = tok;
                 mode = tok === '<%=' || tok === '<%-' ? 'out' : tok === '<%#' ? 'comment' : 'code';
                 inner = '';
                 continue;
@@ -43,26 +46,29 @@ export function compileEjs(src: string): string {
             if (mode === 'code') code += `${inner}\n`;
             else if (mode === 'out') code += `__append(${inner});\n`;
             mode = '';
+            openTok = '';
             trim = tok === '-%>' ? 'newline' : tok === '_%>' ? 'slurp' : '';
             continue;
         }
         inner += tok === '%%>' ? '%>' : tok;
     }
+    if (mode) text += openTok + inner;
     flush();
     return code;
 }
 
 const PRELUDE = `
 const __call = (n, ...a) => { const r = __host(n, JSON.stringify(a)); return r === undefined ? undefined : JSON.parse(r); };
-const variables = __call('variables') ?? {};
-const __get = (o, p, d) => { const segs = Array.isArray(p) ? p : String(p).replace(/\\[(\\w+)\\]/g, '.$1').split('.').filter(Boolean); let c = o; for (const s of segs) { if (c == null) return d; c = c[s]; } return c === undefined ? d : c; };
+let variables = __call('variables') ?? {};
+const __refreshVars = () => { variables = __call('variables') ?? {}; };
+const __get = (o, p, d) => { const segs = Array.isArray(p) ? p : String(p).replace(/\\[\\s*['"]?([^'"\\]]+)['"]?\\s*\\]/g, '.$1').split('.').filter(Boolean); let c = o; for (const s of segs) { if (c == null || s === '__proto__' || s === 'constructor' || s === 'prototype' || !Object.prototype.hasOwnProperty.call(c, s)) return d; c = c[s]; } return c === undefined ? d : c; };
 const _ = { get: __get, has: (o, p) => __get(o, p) !== undefined, isEmpty: v => v == null || (typeof v === 'object' ? Object.keys(v).length === 0 : String(v).length === 0), isNil: v => v == null, clone: v => JSON.parse(JSON.stringify(v)), cloneDeep: v => JSON.parse(JSON.stringify(v)) };
 const getvar = (path, opts) => __call('getvar', path, opts ?? {});
 const getVar = getvar;
-const setvar = (path, value, opts) => __call('setvar', path, value, opts ?? {});
+const setvar = (path, value, opts) => { const r = __call('setvar', path, value, opts ?? {}); __refreshVars(); return r; };
 const setVar = setvar;
-const incvar = (path, n = 1, opts) => __call('incvar', path, n, opts ?? {});
-const decvar = (path, n = 1, opts) => __call('incvar', path, -n, opts ?? {});
+const incvar = (path, n = 1, opts) => { const r = __call('incvar', path, n, opts ?? {}); __refreshVars(); return r; };
+const decvar = (path, n = 1, opts) => { const r = __call('incvar', path, -n, opts ?? {}); __refreshVars(); return r; };
 const getwi = async (book, title) => __call('getwi', title === undefined ? null : book, title === undefined ? book : title);
 const getWorldInfo = getwi;
 const getchar = async () => __call('getchar');
@@ -96,9 +102,12 @@ function hostFor(env: EjsEnv): HostCall {
                 return value;
             }
             case 'incvar': {
-                const [path, n] = args as [string, number];
-                const next = Number(getPath(merged(), String(path), 0)) + Number(n);
-                setPath(env.vars.chat, String(path), next);
+                const [path, n, opts] = args as [string, number, { scope?: string } | undefined];
+                const bag = opts?.scope === 'global' ? env.vars.global : opts?.scope === 'message' ? env.vars.message : env.vars.chat;
+                const base = Number(getPath(opts?.scope ? bag : merged(), String(path), 0));
+                const delta = Number(n);
+                const next = (Number.isFinite(base) ? base : 0) + (Number.isFinite(delta) ? delta : 0);
+                setPath(bag, String(path), next);
                 return next;
             }
             case 'getwi': {
@@ -137,12 +146,24 @@ export async function renderEjs(template: string, env: EjsEnv, depth = 0): Promi
  * that throws gives null. Falls back to one run per template when the batch itself cannot run.
  */
 export async function renderEjsMany(templates: string[], env: EjsEnv): Promise<(string | null)[]> {
-    const code = `${PRELUDE}\n(async () => { const outs = []; for (const f of [${templates.map(templateFunction).join(',\n')}]) { try { outs.push(await f()); } catch (e) { outs.push(null); } } return outs; })()`;
+    const code = `${PRELUDE}\n(async () => { const outs = []; for (const f of [${templates.map(templateFunction).join(',\n')}]) { __refreshVars(); try { outs.push(await f()); } catch (e) { outs.push(null); } } return outs; })()`;
     try {
         const outs = await env.run(code, hostFor(env), 5000);
-        if (Array.isArray(outs) && outs.length === templates.length) return outs.map(o => (o === null ? null : String(o)));
+        if (Array.isArray(outs) && outs.length === templates.length) {
+            const final: (string | null)[] = [];
+            for (const o of outs) {
+                if (o === null) { final.push(null); continue; }
+                const s = String(o);
+                final.push(s.includes('<%') ? await renderEjs(s, env, 1).catch(() => null) : s);
+            }
+            return final;
+        }
     } catch { /* a syntax error in one template stops the batch */ }
-    return Promise.all(templates.map(t => renderEjs(t, env).catch(() => null)));
+    const results: (string | null)[] = [];
+    for (const t of templates) {
+        results.push(await renderEjs(t, env).catch(() => null));
+    }
+    return results;
 }
 
 /**
@@ -170,7 +191,16 @@ export const ejsPlugin: HearthPlugin = {
         const envFor = (input: AssembleInput): EjsEnv => {
             let env = envs.get(input);
             if (env) return env;
-            const macroCtx = api.macros.context({ user: input.userName, char: input.character.name, seed: input.chatId });
+            const macroCtx = api.macros.context({
+                user: input.userName,
+                char: input.character.name,
+                seed: input.chatId,
+                persona: input.persona.description,
+                description: input.character.fields.description,
+                personality: input.character.fields.personality,
+                scenario: input.character.fields.scenario,
+                model: input.model,
+            });
             env = {
                 vars: {
                     global: structuredClone(input.variables.global),
@@ -184,7 +214,12 @@ export const ejsPlugin: HearthPlugin = {
                     personality: input.character.fields.personality,
                     scenario: input.character.fields.scenario,
                 },
-                macros: text => api.macros.evaluate(text, macroCtx),
+                macros: text => {
+                    macroCtx.chatVariables = env!.vars.chat;
+                    macroCtx.globalVariables = env!.vars.global;
+                    macroCtx.messageVariables = env!.vars.message;
+                    return api.macros.evaluate(text, macroCtx);
+                },
                 run: api.sandbox.run,
             };
             envs.set(input, env);
@@ -201,22 +236,35 @@ export const ejsPlugin: HearthPlugin = {
                 }
             }
             if (!targets.length) return;
-            const outs = await renderEjsMany(targets.map(t => t.template), envFor(input));
+            const env = envFor(input);
+            const outs = await renderEjsMany(targets.map(t => t.template), env);
             const rendered = new Map<LoreEntry, string>();
             targets.forEach((t, i) => {
                 const out = outs[i];
                 // A template that failed stays as it is; the prompt pass tries it again and reports it.
                 if (out !== null) rendered.set(t.entry, [...t.decorators, out].join('\n'));
             });
+            // Keep assemble() macros aware of preprocessing variable updates.
+            input.variables = {
+                chat: structuredClone(env.vars.chat),
+                global: structuredClone(env.vars.global),
+            };
             // The stored books are not touched: this assembly gets copies with the output.
             input.lore.sources = input.lore.sources.map(source => source.book.entries.some(e => rendered.has(e))
                 ? { ...source, book: { ...source.book, entries: source.book.entries.map(e => (rendered.has(e) ? { ...e, content: rendered.get(e)! } : e)) } }
                 : source);
+            env.books = input.lore.sources.map(s => s.book);
         });
 
         api.onAfterAssemble(async (result, ctx) => {
             if (!result.parts.some(p => p.content.includes('<%'))) return;
             const env = envFor(ctx.input);
+            // Pick up variable writes made by macros during assemble().
+            if (result.variables) {
+                env.vars.chat = structuredClone(result.variables.chat);
+                env.vars.global = structuredClone(result.variables.global);
+            }
+            env.books = ctx.input.lore.sources.map(s => s.book);
             let failed = false;
             for (const part of result.parts) {
                 if (!part.content.includes('<%')) continue;
@@ -232,7 +280,12 @@ export const ejsPlugin: HearthPlugin = {
             result.parts = result.parts.filter(p => p.content);
             result.messages = result.parts.map(p => ({ role: p.role, content: p.content, ...(p.name ? { name: p.name } : {}) }));
             result.tokens.total = result.parts.reduce((s, p) => s + p.tokens, 0);
-            if (!failed) result.warnings = result.warnings.filter(w => !w.includes('<%'));
+            result.variables = {
+                chat: structuredClone(env.vars.chat),
+                global: structuredClone(env.vars.global),
+            };
+            const hasLeftover = result.parts.some(p => !p.messageId && /<%[\s\S]*?%>/.test(p.content));
+            if (!failed && !hasLeftover) result.warnings = result.warnings.filter(w => !w.includes('<%'));
         });
     },
 };

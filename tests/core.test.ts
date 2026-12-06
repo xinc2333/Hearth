@@ -11,7 +11,7 @@ import { assemble, type AssembleInput } from '../src/core/assemble.ts';
 import { DEFAULT_LORE_SETTINGS, type ChatMessage, type Character, type Lorebook, type Preset } from '../src/core/types.ts';
 import { fromStWorldEntry } from '../src/core/compat/st-lorebook.ts';
 
-import { ELDORIA, MEOWSSIAH as MEOW, SERAPHINA } from './fixtures.ts';
+import { ELDORIA, SERAPHINA, SPRESET_PRESET } from './fixtures.ts';
 
 function msg(id: string, role: 'user' | 'assistant', name: string, content: string): ChatMessage {
     return { id, role, name, swipes: [{ id: `${id}s`, content, createdAt: 0 }], activeSwipe: 0, hidden: false, createdAt: 0 };
@@ -86,8 +86,8 @@ test('imports the Eldoria world book', { skip: !existsSync(ELDORIA) }, () => {
     assert.ok(book.entries.every(e => typeof e.content === 'string'));
 });
 
-test('imports the Meowssiah preset with its prompt order', { skip: !existsSync(MEOW) }, () => {
-    const preset = importStPreset(JSON.parse(readFileSync(MEOW, 'utf8')), 'Meowssiah', 'Meowssiah-2.1.6.json');
+test('imports an SPreset preset with its prompt order', { skip: !existsSync(SPRESET_PRESET) }, () => {
+    const preset = importStPreset(JSON.parse(readFileSync(SPRESET_PRESET, 'utf8')), 'SPresetFixture', 'spreset-preset.json');
     assert.equal(preset.prompts.length, 56);
     assert.equal(preset.order.length, 54);
     assert.equal(preset.order.filter(o => o.enabled).length, 38);
@@ -148,9 +148,9 @@ test('world info: keywords, secondary logic, at-depth injection and budget', () 
     assert.equal(result.lore.activated.length, 4);
 });
 
-test('assembles the Meowssiah preset without errors', { skip: !existsSync(MEOW) || !existsSync(SERAPHINA) }, () => {
+test('assembles an SPreset preset without errors', { skip: !existsSync(SPRESET_PRESET) || !existsSync(SERAPHINA) }, () => {
     const { character } = importCardFile(new Uint8Array(readFileSync(SERAPHINA)), 'default_Seraphina.png');
-    const preset = importStPreset(JSON.parse(readFileSync(MEOW, 'utf8')), 'Meowssiah', 'Meowssiah-2.1.6.json');
+    const preset = importStPreset(JSON.parse(readFileSync(SPRESET_PRESET, 'utf8')), 'SPresetFixture', 'spreset-preset.json');
     const chat = [msg('m0', 'assistant', 'Seraphina', character.fields.firstMessage), msg('m1', 'user', 'Alex', '你好，这是哪里？')];
     const result = assemble(baseInput(character, preset, chat));
     assert.ok(result.parts.length > 5);

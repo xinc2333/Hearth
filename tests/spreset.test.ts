@@ -7,10 +7,10 @@ import { importCardFile } from '../src/core/compat/st-card.ts';
 import { importStPreset } from '../src/core/compat/st-preset.ts';
 import { normalizeModelOutput, unescapeLiteral } from '../src/core/output.ts';
 import { DEFAULT_LORE_SETTINGS } from '../src/core/types.ts';
-import { cleanCatgodText, isCatgodPreset, setupSpreset } from '../src/plugins/tavern-helper/spreset.ts';
+import { cleanSpresetText, isSpresetPreset, setupSpreset, spresetConfig } from '../src/plugins/tavern-helper/spreset.ts';
 import { PluginHost } from '../src/server/plugins.ts';
 
-import { MEOWSSIAH as MEOW, SERAPHINA } from './fixtures.ts';
+import { SERAPHINA, SPRESET_PRESET } from './fixtures.ts';
 
 test('unescapes literal \\n in prose but leaves code blocks and clean text alone', () => {
     assert.equal(unescapeLiteral('她笑了。\\n\\n“你好。”\\n'), '她笑了。\n\n“你好。”\n');
@@ -34,28 +34,31 @@ test('formats reply-tool JSON into tagged text, including truncated streams', ()
     assert.equal(normalizeModelOutput(wrapped), '<game>\n她笑了\n</game>');
     const inline = '<think_nya>\n想想\n</think_nya>\n<|tool_call|>{"content": "<game>正文</game>"}</|tool_call|>';
     // Shape produced by the provider for real tool calls.
-    const streamed = '\n<|tool_call|>soliumbra_reply\n{"think_nya":"嗯","game_content":"\\u003cgame\\u003e\\n正文\\n\\u003c/game\\u003e"}';
+    const streamed = '\n<|tool_call|>preset_reply\n{"think_nya":"嗯","game_content":"\\u003cgame\\u003e\\n正文\\n\\u003c/game\\u003e"}';
     assert.equal(normalizeModelOutput(streamed), '<think_nya>\n嗯\n</think_nya><!--</think>-->\n<game>\n正文\n</game>');
     assert.equal(normalizeModelOutput(inline), '<think_nya>\n想想\n</think_nya>\n<game>正文</game>');
-    // 2.1.7: placeholder thinking (pg models) is never shown; calls mentioned while thinking cannot run.
-    assert.equal(normalizeModelOutput(JSON.stringify({ think_nya: '[REDACTED: 历史轮次软萌思考已折叠]', game_content: '<game>正文</game>' })), '<game>正文</game>');
+    // Placeholder thinking (folded history) is never shown; calls mentioned while thinking cannot run.
+    assert.equal(normalizeModelOutput(JSON.stringify({ think_nya: '[REDACTED: 历史轮次思考已折叠]', game_content: '<game>正文</game>' })), '<game>正文</game>');
     assert.ok(!normalizeModelOutput(JSON.stringify({ think_nya: "要不要 _.set('好感', 1)", game_content: '正文' })).includes('_.set('));
 });
 
 test('strips SPreset control markers and leaves the preset text as written', () => {
-    const cleaned = cleanCatgodText('<|sep|><|merge|>小猫之神会使用reply工具回复，先思考~<run_tool_replacement>\n<<<|catgodml|enableMenu>>>');
-    assert.equal(cleaned, '小猫之神会使用reply工具回复，先思考~');
-    assert.equal(cleanCatgodText('<<<|catgodml|menu:角色控制:😸活人感加强>>>\n要有活人感'), '要有活人感');
-    assert.equal(cleanCatgodText('<<<|catgodml|setLastMessage:你好>>>'), '');
-    assert.equal(cleanCatgodText('普通文本\n\n不变'), '普通文本\n\n不变');
+    const cleaned = cleanSpresetText('<|sep|><|merge|>预设使用 reply 工具回复，先思考。<run_tool_replacement>\n<<<|catgodml|enableMenu>>>');
+    assert.equal(cleaned, '预设使用 reply 工具回复，先思考。');
+    assert.equal(cleanSpresetText('<<<|catgodml|menu:角色控制:活人感加强>>>\n要有活人感'), '要有活人感');
+    assert.equal(cleanSpresetText('<<<|catgodml|setLastMessage:你好>>>'), '');
+    assert.equal(cleanSpresetText('普通文本\n\n不变'), '普通文本\n\n不变');
 });
 
-test('without its own request script, the built-in adapter strips markers and attaches the reply tool', { skip: !existsSync(MEOW) || !existsSync(SERAPHINA) }, async () => {
-    const preset = importStPreset(JSON.parse(readFileSync(MEOW, 'utf8')), 'Meowssiah', 'Meowssiah-2.1.6.json');
+test('without its own request script, the built-in adapter strips markers and attaches the reply tool', { skip: !existsSync(SPRESET_PRESET) || !existsSync(SERAPHINA) }, async () => {
+    const preset = importStPreset(JSON.parse(readFileSync(SPRESET_PRESET, 'utf8')), 'SPresetFixture', 'spreset-preset.json');
     // Simulate an SPreset preset that has no Stage 1 script.
     const settings = preset.prompts.find(p => p.id === 'SPresetSettings')!;
     settings.content = JSON.stringify({ ...JSON.parse(settings.content), FinalRequestProcessing: { enabled: false, script: '' } });
-    assert.ok(isCatgodPreset(preset));
+    assert.ok(isSpresetPreset(preset));
+    const binding = Object.values((spresetConfig(preset)?.ToolBindings ?? {}) as Record<string, { enabled?: boolean; resolvedName?: string; form?: { name?: string } }>).find(b => b?.enabled);
+    const expectedTool = binding?.resolvedName ?? binding?.form?.name;
+    assert.ok(expectedTool);
     const { character } = importCardFile(new Uint8Array(readFileSync(SERAPHINA)), 'x.png');
     const msg = (id: string, role: 'user' | 'assistant', name: string, content: string) => ({ id, role, name, swipes: [{ id: `${id}s`, content, createdAt: 0 }], activeSwipe: 0, hidden: false, createdAt: 0 });
     const input = {
@@ -82,7 +85,7 @@ test('without its own request script, the built-in adapter strips markers and at
     // The preset binds a reply tool and its init entry carries <run_tool_replacement>: the request
     // carries that tool, as the preset's own Stage 1 script would send it.
     const tools = (result.request?.tools ?? []) as { function: { name: string; parameters: { required: string[] } } }[];
-    assert.equal(tools[0]?.function.name, 'soliumbra_reply');
+    assert.equal(tools[0]?.function.name, expectedTool);
     assert.deepEqual(tools[0]?.function.parameters.required, ['think_nya', 'game_content']);
     assert.equal(result.request?.tool_choice, 'required');
 });

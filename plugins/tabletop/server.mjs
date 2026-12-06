@@ -7302,6 +7302,18 @@ function replyOptions(chat) {
   };
 }
 
+// src/core/tokens.ts
+var CJK = /[　-〿぀-ヿ㐀-䶿一-鿿가-힯豈-﫿＀-￯]/g;
+function estimateTokens(text) {
+  if (!text) {
+    return 0;
+  }
+  const cjk = text.match(CJK)?.length ?? 0;
+  const rest = text.length - cjk;
+  return Math.ceil(cjk + rest / 3.6);
+}
+var MESSAGE_OVERHEAD = 4;
+
 // src/plugins/tabletop/rules.ts
 var PROTAGONIST = "\u4E3B\u89D2";
 var CORE_ATTRIBUTES = ["\u529B\u91CF", "\u654F\u6377", "\u4F53\u8D28", "\u611F\u77E5", "\u667A\u529B", "\u610F\u5FD7", "\u9B45\u529B", "\u53E3\u624D"];
@@ -7529,9 +7541,15 @@ function parseSheetPatch(text) {
   const data = parseYamlObject(text);
   const sheet = readSheet(data);
   if (!Object.keys(sheet.characters).length && !sheet.relations.length && !sheet.bonds.length && !Object.keys(sheet.custom).length) throw new Error("\u89D2\u8272\u8868\u91CC\u6CA1\u6709\u89D2\u8272\uFF0C\u4E5F\u6CA1\u6709\u6001\u5EA6");
-  const given = { characters: {}, relations: /* @__PURE__ */ new Map() };
+  const given = { characters: {}, traits: {}, relations: /* @__PURE__ */ new Map() };
   if (isRecord(data["\u89D2\u8272"])) {
-    for (const [name, raw] of Object.entries(data["\u89D2\u8272"])) given.characters[name.trim()] = new Set(isRecord(raw) ? Object.keys(raw) : []);
+    for (const [name, raw] of Object.entries(data["\u89D2\u8272"])) {
+      const key = name.trim();
+      given.characters[key] = new Set(isRecord(raw) ? Object.keys(raw) : []);
+      if (isRecord(raw) && isRecord(raw["\u6027\u683C"])) {
+        given.traits[key] = new Set(Object.keys(raw["\u6027\u683C"]));
+      }
+    }
   }
   if (Array.isArray(data["\u6001\u5EA6"])) {
     for (const raw of data["\u6001\u5EA6"]) {
@@ -7557,7 +7575,16 @@ function mergeSheet(base, patch, given) {
     }
     if (keys.has("\u5C5E\u6027")) Object.assign(old.attributes, c.attributes);
     if (keys.has("\u7279\u957F")) Object.assign(old.skills, c.skills);
-    if (keys.has("\u6027\u683C")) Object.assign(old.traits, c.traits);
+    if (keys.has("\u6027\u683C")) {
+      const traitKeys = given?.traits?.[name];
+      if (traitKeys) {
+        for (const tk of traitKeys) {
+          if (tk === "\u654F\u611F" || tk === "\u8BB0\u4EC7" || tk === "\u591A\u7591") old.traits[tk] = c.traits[tk];
+        }
+      } else {
+        Object.assign(old.traits, c.traits);
+      }
+    }
     if (keys.has("\u72B6\u6001")) old.status = c.status;
     if (keys.has("\u522B\u540D")) old.aliases = c.aliases;
     if (keys.has("\u4F9D\u636E")) old.basis = c.basis;
@@ -7583,9 +7610,9 @@ function mergeSheet(base, patch, given) {
   for (const b of patch.bonds) upsertBond(next.bonds, b);
   return next;
 }
-function removeCharacter(sheet, name) {
+function removeCharacter(sheet, name, userName = "") {
   const next = structuredClone(sheet);
-  const key = resolveName(next, name);
+  const key = resolveName(next, name, userName);
   if (!key) throw new Error(`\u89D2\u8272\u8868\u91CC\u6CA1\u6709\u300C${name}\u300D`);
   delete next.characters[key];
   next.relations = next.relations.filter((r) => r.from !== key && r.to !== key);
@@ -7628,22 +7655,28 @@ function sheetToYaml(sheet) {
   return import_yaml.default.stringify(sheetYamlObject(sheet), { lineWidth: 0 }).trimEnd();
 }
 function resolveName(sheet, name, userName = "") {
-  const n = name.replace(/[（(].*?[)）]/g, "").trim();
+  const trimmed = name.trim();
+  const stripped = trimmed.replace(/[（(].*?[)）]/g, "").trim();
+  const n = stripped || trimmed.replace(/^[（(]|[)）]$/g, "").trim();
   if (!n) return null;
-  if (sheet.characters[n]) return n;
-  if (n === PROTAGONIST || n === userName || /^(我|你|玩家|用户|\{\{user\}\})$/i.test(n)) return sheet.characters[PROTAGONIST] ? PROTAGONIST : null;
-  for (const [key, c] of Object.entries(sheet.characters)) {
-    if (c.aliases.includes(n)) return key;
+  if (Object.hasOwn(sheet.characters, n)) return n;
+  if (n === PROTAGONIST || userName && n === userName || /^(我|你|玩家|用户|\{\{user\}\})$/i.test(n)) {
+    return Object.hasOwn(sheet.characters, PROTAGONIST) ? PROTAGONIST : null;
   }
   const lower = n.toLowerCase();
+  for (const [key, c] of Object.entries(sheet.characters)) {
+    if (c.aliases.some((a) => a === n || a.toLowerCase() === lower)) return key;
+  }
   for (const key of Object.keys(sheet.characters)) {
     if (key.toLowerCase() === lower) return key;
   }
   return null;
 }
 function canonicalName(name, userName = "") {
-  const n = name.replace(/[（(].*?[)）]/g, "").trim();
-  return n === userName || /^(我|你|玩家|用户)$/.test(n) ? PROTAGONIST : n;
+  const trimmed = name.trim();
+  const stripped = trimmed.replace(/[（(].*?[)）]/g, "").trim();
+  const n = stripped || trimmed.replace(/^[（(]|[)）]$/g, "").trim();
+  return userName && n === userName || /^(我|你|玩家|用户|\{\{user\}\})$/i.test(n) ? PROTAGONIST : n;
 }
 function cardSheet(character) {
   const raw = character?.extra?.hearth?.rpg;
@@ -7683,6 +7716,7 @@ function messageData(message) {
 }
 function stateBefore(chat, index, character) {
   for (let i = Math.min(index, chat.messages.length) - 1; i >= 0; i--) {
+    if (chat.messages[i].hidden) continue;
     const state = swipeData(chat.messages[i])?.state;
     if (state) return normalizeSheet(state);
   }
@@ -7745,7 +7779,7 @@ function applyAttitude(state, from, to, changes, reason) {
     if (real) done.push(`${AXIS_LABEL[axis]}${real > 0 ? "+" : ""}${fmt(real)}`);
   }
   const change = done.join(" ");
-  addReason(rel, state.turn, reason, change);
+  if (change) addReason(rel, state.turn, reason, change);
   return change;
 }
 function changeFamiliarity(state, from, to, delta) {
@@ -7936,7 +7970,7 @@ var adaptTask = {
     if (op.action === "\u5220\u9664") {
       if (!op.path.length) throw new Error("\u8BF7\u5199\u660E\u8981\u5220\u9664\u54EA\u4E2A\u89D2\u8272\uFF0C\u4F8B\u5982\u300C\u8DD1\u56E2\u89D2\u8272\u8868 \u203A \u6797\u665A\u300D");
       if (!current) throw new Error("\u8FD9\u5F20\u5361\u8FD8\u6CA1\u6709\u8DD1\u56E2\u89D2\u8272\u8868");
-      const next2 = removeCharacter(current, op.path[0]);
+      const next2 = removeCharacter(current, op.path[0], ctx.userName);
       return { ops: write(next2), label: `${ADDRESS} \u203A ${op.path[0]}`, before, after: sheetToYaml(next2) };
     }
     if (op.action !== "\u6539\u5199" && op.action !== "\u65B0\u589E") throw new Error(`${ADDRESS}\u53EA\u652F\u6301\u3010\u6539\u5199\u3011\u548C\u3010\u5220\u9664\u3011`);
@@ -8016,8 +8050,8 @@ function parseArgs(text) {
   for (const t of tries) {
     if (!t) continue;
     try {
-      const v = JSON.parse(t.trim());
-      if (isRecord2(v)) return v;
+      const v = JSON.parse(t.trim().replace(/^```(?:json)?\s*|\s*```$/g, ""));
+      if (isRecord2(v) && Array.isArray(v.checks)) return v;
     } catch {
     }
   }
@@ -8054,7 +8088,15 @@ function effectiveValue(c, attribute, skill, estimate) {
 }
 function characterFor(state, added, name, attribute, estimate, userName) {
   const key = resolveName(state, name, userName);
-  if (key) return { key, sheet: state.characters[key] };
+  if (key) {
+    const sheet = state.characters[key];
+    if (sheet.temporary && sheet.attributes[attribute] === void 0 && estimate !== null && estimate > 0) {
+      sheet.attributes[attribute] = Math.round(estimate);
+      added[key] = sheet;
+      return { key, sheet, estimated: true };
+    }
+    return { key, sheet };
+  }
   const fresh = canonicalName(name, userName) || "\u65E0\u540D";
   if (estimate !== null && estimate > 0) {
     const sheet = state.characters[fresh] ?? newCharacter();
@@ -8062,7 +8104,7 @@ function characterFor(state, added, name, attribute, estimate, userName) {
     sheet.attributes[attribute] ??= Math.round(estimate);
     state.characters[fresh] = sheet;
     added[fresh] = sheet;
-    return { key: fresh, sheet };
+    return { key: fresh, sheet, estimated: true };
   }
   return { key: fresh };
 }
@@ -8073,8 +8115,9 @@ function resolveChecks(args, state, userName, rules, added, random = Math.random
     const attribute = str2(raw.attribute) || "\u654F\u6377";
     const action = str2(raw.action) || "\u884C\u52A8";
     const skill = str2(raw.skill);
-    const actor = characterFor(state, added, str2(raw.actor) || PROTAGONIST, attribute, num2(raw.actor_value), userName);
-    const me = actor.sheet ? effectiveValue(actor.sheet, attribute, skill, null) : effectiveValue(void 0, attribute, "", num2(raw.actor_value));
+    const actorEst = num2(raw.actor_value);
+    const actor = characterFor(state, added, str2(raw.actor) || PROTAGONIST, attribute, actorEst, userName);
+    const me = actor.sheet ? effectiveValue(actor.sheet, attribute, actor.estimated ? "" : skill, actorEst) : effectiveValue(void 0, attribute, "", actorEst);
     const mods = clampModifiers(Array.isArray(raw.modifiers) ? raw.modifiers.filter(isRecord2).map((m) => ({ reason: str2(m.reason), factor: num2(m.factor) ?? NaN })) : []);
     const value = me.value * mods.product;
     const steps = [...me.steps, ...mods.list.map((m) => `${m.reason}\xD7${fmt(m.factor)}`)];
@@ -8083,8 +8126,9 @@ function resolveChecks(args, state, userName, rules, added, random = Math.random
     const opp = isRecord2(raw.opponent) ? raw.opponent : null;
     if (opp && str2(opp.name)) {
       const oppAttr = str2(opp.attribute) || attribute;
-      const who = characterFor(state, added, str2(opp.name), oppAttr, num2(opp.value), userName);
-      const them = who.sheet ? effectiveValue(who.sheet, oppAttr, str2(opp.skill), null) : effectiveValue(void 0, oppAttr, "", num2(opp.value));
+      const oppEst = num2(opp.value);
+      const who = characterFor(state, added, str2(opp.name), oppAttr, oppEst, userName);
+      const them = who.sheet ? effectiveValue(who.sheet, oppAttr, who.estimated ? "" : str2(opp.skill), oppEst) : effectiveValue(void 0, oppAttr, "", oppEst);
       difficulty = them.value;
       target = { opponent: who.key, attribute: oppAttr, value: them.value, steps: them.steps };
     } else {
@@ -8130,7 +8174,7 @@ async function runRuling(deps) {
     rounds = round;
     const res = await deps.send(body);
     const call = res.toolCalls.find((c) => c.function?.name === CHECK_TOOL_NAME) ?? res.toolCalls.find((c) => /"checks"/.test(c.function?.arguments ?? ""));
-    const args = call ? parseArgs(call.function?.arguments ?? "") : parseArgs(res.text);
+    const args = parseArgs(call?.function?.arguments || res.text);
     if (!args) {
       if (round === 1) throw new Error(res.toolCalls.length ? `\u6A21\u578B\u8C03\u7528\u4E86 ${res.toolCalls.map((c) => c.function?.name).join("\u3001")}\uFF0C\u6CA1\u6709\u8C03\u7528\u63B7\u9AB0\u5DE5\u5177` : "\u6A21\u578B\u6CA1\u6709\u8C03\u7528\u63B7\u9AB0\u5DE5\u5177");
       break;
@@ -8141,14 +8185,17 @@ async function runRuling(deps) {
     deps.onRound?.(round, body, [...checks]);
     if (args.done !== false || !results.length || round === deps.rules.maxRounds) break;
     const id = call?.id ?? `call_hearth_check_${round}`;
+    const toolName = call?.function?.name || CHECK_TOOL_NAME;
+    const baseIdx = checks.length - results.length;
+    const lines = results.map((c, i) => checkResultLine(c, baseIdx + i)).join("\n");
     const messages = [...body.messages];
     messages.push(
       call ? { role: "assistant", content: res.text || null, tool_calls: [{ ...call, id, type: "function" }], ..."thoughtSignature" in call ? { thoughtSignature: call.thoughtSignature } : {} } : { role: "assistant", content: res.text },
-      call ? { role: "tool", tool_call_id: id, name: CHECK_TOOL_NAME, content: `\u63B7\u9AB0\u7ED3\u679C\uFF1A
-${results.map((c, i) => checkResultLine(c, checks.length - results.length + i)).join("\n")}
+      call ? { role: "tool", tool_call_id: id, name: toolName, content: `\u63B7\u9AB0\u7ED3\u679C\uFF1A
+${lines}
 
 \u8FD8\u6709\u8981\u770B\u8FD9\u4E9B\u7ED3\u679C\u624D\u80FD\u51B3\u5B9A\u7684\u68C0\u5B9A\uFF0C\u5C31\u7EE7\u7EED\u8C03\u7528 ${CHECK_TOOL_NAME}\uFF1B\u6CA1\u6709\u4E86\u5C31\u8BA9 checks \u7559\u7A7A\u3001done \u586B true\u3002` } : { role: "user", content: `\u63B7\u9AB0\u7ED3\u679C\uFF1A
-${results.map((c, i) => checkResultLine(c, i)).join("\n")}` }
+${lines}` }
     );
     body = { ...body, messages };
   }
@@ -8166,9 +8213,23 @@ var RECENT_SCENES = 3;
 var MIN_NAME_LENGTH = 2;
 var isStory = (m) => m.mode !== "edit" && !m.hidden;
 var textOf = (m) => m?.swipes[m.activeSwipe]?.content ?? "";
+function visibleProse(text) {
+  return text.replace(/<(think_nya|report_nya|think|thinking|thought|UpdateVariable|结算)~?>[\s\S]*?<\/\1~?>/gi, "").replace(/```html[\s\S]*?```/gi, "").replace(/<(style|script)[\s\S]*?<\/\1>/gi, "").replace(/<!DOCTYPE[\s\S]*?<\/html>/gi, "");
+}
+function hasName(haystack, lowerHay, name) {
+  if (name.length < MIN_NAME_LENGTH) return false;
+  if (/^[A-Za-z0-9_ -]+$/.test(name)) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, "i").test(haystack);
+  }
+  return lowerHay.includes(name.toLowerCase());
+}
 function mentioned(state, text) {
   if (!text) return [];
-  return Object.entries(state.characters).filter(([name, c]) => [name, ...c.aliases].some((n) => n.length >= MIN_NAME_LENGTH && text.includes(n))).map(([name]) => name);
+  const clean = visibleProse(text);
+  if (!clean) return [];
+  const lower = clean.toLowerCase();
+  return Object.entries(state.characters).filter(([name, c]) => [name, ...c.aliases].some((n) => hasName(clean, lower, n))).map(([name]) => name);
 }
 function sceneOf(input) {
   const { state, userName } = input;
@@ -8197,7 +8258,6 @@ function sceneOf(input) {
 
 // src/plugins/tabletop/settle.ts
 var SETTLE_TOOL_NAME = "hearth_settle";
-var BLOCK = /<结算>([\s\S]*?)(?:<\/结算>|$)/;
 var MAX_ATTRIBUTE_CHANGE = 10;
 var KEEP_LOG = 60;
 function settleTool() {
@@ -8309,7 +8369,7 @@ function parseSettleArgs(text) {
 }
 function attributePairs(text, multiplier = false) {
   const out = {};
-  const re = multiplier ? /([^\s\d×x*:：,，、]+)\s*[×x*]\s*(\d+(?:\.\d+)?)/g : /([^\s\d:：,，、+\-]+)\s*[:：]?\s*(\d+(?:\.\d+)?)/g;
+  const re = multiplier ? /([^\s\d×xX*:：,，、]+)\s*[×xX*]\s*(\d+(?:\.\d+)?)/g : /([^\s\d:：,，、+\-]+)\s*[:：]?\s*(\d+(?:\.\d+)?)/g;
   for (const m of text.matchAll(re)) out[m[1]] = Number(m[2]);
   return out;
 }
@@ -8351,6 +8411,7 @@ var Settler = class {
   }
   attitude(name, changes, reason) {
     if (!Object.values(changes).some(Boolean)) return null;
+    if (this.isProtagonist(name)) throw new Error("\u4E3B\u89D2\u81EA\u5DF1\u7684\u611F\u60C5\u7531\u73A9\u5BB6\u51B3\u5B9A\uFF0C\u4E0D\u8BB0\u5F55");
     const from = this.who(name, true);
     if (from === PROTAGONIST) throw new Error("\u4E3B\u89D2\u81EA\u5DF1\u7684\u611F\u60C5\u7531\u73A9\u5BB6\u51B3\u5B9A\uFF0C\u4E0D\u8BB0\u5F55");
     const { familiarity = 0, ...axes } = changes;
@@ -8368,10 +8429,12 @@ var Settler = class {
     return { kind: "attitude", who: from, text: `${from}\u2192${PROTAGONIST}\uFF1A${parts.join(" ")}${reason ? `\uFF08${reason}\uFF09` : ""}` };
   }
   bond(a, b, now, reason) {
+    if (this.isProtagonist(a) || this.isProtagonist(b)) throw new Error("\u548C\u4E3B\u89D2\u6709\u5173\u7684\u5199\u5728\u6001\u5EA6\u91CC");
+    const nameA = resolveName(this.state, a, this.userName) ?? canonicalName(a, this.userName);
+    const nameB = resolveName(this.state, b, this.userName) ?? canonicalName(b, this.userName);
+    if (!nameA || !nameB || nameA === nameB || !now) throw new Error("\u9700\u8981\u4E24\u4E2A\u4E0D\u540C\u7684\u89D2\u8272\u548C\u73B0\u5728\u7684\u5173\u7CFB");
     const x = this.who(a, true);
     const y = this.who(b, true);
-    if (x === PROTAGONIST || y === PROTAGONIST) throw new Error("\u548C\u4E3B\u89D2\u6709\u5173\u7684\u5199\u5728\u6001\u5EA6\u91CC");
-    if (x === y || !now) throw new Error("\u9700\u8981\u4E24\u4E2A\u4E0D\u540C\u7684\u89D2\u8272\u548C\u73B0\u5728\u7684\u5173\u7CFB");
     const old = this.state.bonds.find((v) => sameBond(v, x, y));
     if (old?.text === now) return null;
     const bond = old ?? { between: [x, y], text: now, reasons: [] };
@@ -8382,6 +8445,7 @@ var Settler = class {
     return { kind: "bond", who: x, text: `${x}\u4E0E${y}\uFF1A${now}${reason ? `\uFF08${reason}\uFF09` : ""}` };
   }
   addStatus(name, label, effectsText, note) {
+    if (!label) throw new Error("\u7F3A\u5C11\u72B6\u6001\u540D\u79F0");
     const key = this.who(name);
     const c = this.state.characters[key];
     const effects = attributePairs(effectsText, true);
@@ -8413,6 +8477,7 @@ var Settler = class {
     return { kind: "new", who: key, text: `${key}\uFF1A${existing ? "\u6B63\u5F0F\u5EFA\u6863" : "\u65B0\u767B\u573A"}` };
   }
   growth(name, item, change, reason) {
+    if (!item) throw new Error("\u7F3A\u5C11\u5C5E\u6027\u6216\u7279\u957F\u540D\u79F0");
     const key = this.who(name);
     const c = this.state.characters[key];
     if (change.trim() in SKILL_LEVELS) {
@@ -8435,7 +8500,9 @@ function applySettleArgs(state, args, userName) {
     s.run(`\u65B0\u89D2\u8272 ${str3(it.name)}`, () => s.newCharacter(str3(it.name), str3(it.attributes), str3(it.note)));
   }
   for (const it of items(args.attitudes)) {
-    const changes = Object.fromEntries([...AXES.map(([k]) => k), "familiarity"].map((k) => [k, num3(it[k])]));
+    const changes = {};
+    for (const [k, label] of AXES) changes[k] = num3(it[k] !== void 0 ? it[k] : it[label]);
+    changes.familiarity = num3(it.familiarity !== void 0 ? it.familiarity : it["\u719F\u6089"] ?? it["\u719F\u6089\u5EA6"]);
     s.run(`\u6001\u5EA6 ${str3(it.who)}`, () => s.attitude(str3(it.who), changes, str3(it.reason)));
   }
   for (const it of items(args.bonds)) {
@@ -8455,16 +8522,21 @@ function applySettleArgs(state, args, userName) {
   return s.results;
 }
 function extractSettlement(text) {
-  const m = text.match(BLOCK);
-  if (!m) return { text, raw: null };
-  const cleaned = (text.slice(0, m.index) + text.slice((m.index ?? 0) + m[0].length)).replace(/```\s*```/g, "").replace(/\n{3,}/g, "\n\n").trim();
-  return { text: cleaned, raw: m[1].trim() };
+  const masked = text.replace(/<(think_nya|report_nya|think|thinking|thought)~?>[\s\S]*?<\/\1~?>/gi, (m2) => " ".repeat(m2.length));
+  const closed = masked.match(/<结算>([\s\S]*?)<\/结算>/);
+  const m = closed ?? masked.match(/(?:^|\n)[ \t]*<结算>([\s\S]*)$/);
+  if (!m || m.index === void 0) return { text, raw: null };
+  const start = closed ? m.index : text.indexOf("<\u7ED3\u7B97>", m.index);
+  const end = closed ? m.index + m[0].length : text.length;
+  const raw = text.slice(start + "<\u7ED3\u7B97>".length, closed ? end - "</\u7ED3\u7B97>".length : end).trim();
+  const cleaned = (text.slice(0, start) + text.slice(end)).replace(/```\s*```/g, "").replace(/\n{3,}/g, "\n\n").trim();
+  return { text: cleaned, raw };
 }
 var AXIS_BY_LABEL = Object.fromEntries(AXES.map(([k, l]) => [l, k]));
 function axisChanges(text) {
   const out = {};
   for (const m of text.matchAll(/(亲近|怨恨|信任|敬重|畏惧|吸引)\s*([+＋\-－−]\s*\d+(?:\.\d+)?)/g)) {
-    out[AXIS_BY_LABEL[m[1]]] = Number(m[2].replace(/[＋\s]/g, "+").replace(/[－−]/g, "-"));
+    out[AXIS_BY_LABEL[m[1]]] = Number(m[2].replace(/[＋\s]/g, "").replace(/[－−]/g, "-"));
   }
   return out;
 }
@@ -8484,8 +8556,7 @@ function applySettlement(state, raw, userName) {
         const p = pair(cells[1] ?? "");
         if (!p) throw new Error(`\u770B\u4E0D\u61C2\u8FD9\u4E00\u884C\uFF08\u9700\u8981\u300C${kind}\uFF5CA\u2192\u4E3B\u89D2\uFF5C\u2026\uFF5C\u7F18\u7531\u300D\uFF09`);
         if (s.isProtagonist(p[0])) throw new Error("\u4E3B\u89D2\u81EA\u5DF1\u7684\u611F\u60C5\u7531\u73A9\u5BB6\u51B3\u5B9A\uFF0C\u4E0D\u8BB0\u5F55");
-        const to = s.who(p[1], true);
-        if (to !== PROTAGONIST) throw new Error("\u53EA\u8BB0\u5F55\u522B\u4EBA\u5BF9\u4E3B\u89D2\u7684\u6001\u5EA6\uFF1B\u89D2\u8272\u4E4B\u95F4\u5199\u300C\u5173\u7CFB\u300D");
+        if (!s.isProtagonist(p[1])) throw new Error("\u53EA\u8BB0\u5F55\u522B\u4EBA\u5BF9\u4E3B\u89D2\u7684\u6001\u5EA6\uFF1B\u89D2\u8272\u4E4B\u95F4\u5199\u300C\u5173\u7CFB\u300D");
         if (kind === "\u6001\u5EA6") {
           const changes = axisChanges(cells[2] ?? "");
           if (!Object.keys(changes).length) throw new Error("\u770B\u4E0D\u61C2\u8FD9\u4E00\u884C\uFF08\u9700\u8981\u300C\u6001\u5EA6\uFF5CA\u2192\u4E3B\u89D2\uFF5C\u4EB2\u8FD1+8\uFF5C\u7F18\u7531\u300D\uFF09");
@@ -8565,8 +8636,7 @@ function appendStep(body, step, label) {
     const name = String(result.name ?? prev.call.function?.name ?? "context");
     const x = extras(prev.message, prev.call);
     const id = `call_hearth_${label}`;
-    if (step.lead?.trim()) messages.push({ role: "assistant", content: step.lead.trim(), ...x.message });
-    messages.push({ role: "assistant", ...x.message, tool_calls: [{ id, type: "function", function: { name, arguments: argsLike(prev.call, `hearth_${label}`) }, ...x.call }] });
+    messages.push({ role: "assistant", content: step.lead?.trim() || null, ...x.message, tool_calls: [{ id, type: "function", function: { name, arguments: argsLike(prev.call, `hearth_${label}`) }, ...x.call }] });
     messages.push({ role: "tool", tool_call_id: id, name, content: step.content });
   } else {
     messages.push({ role: step.role ?? "system", content: step.content });
@@ -8592,7 +8662,7 @@ function appendReply(body, text) {
     const field = keys.includes("game_content") ? "game_content" : keys[0] ?? "content";
     const x = extras(prev.message, prev.call);
     const id = "call_hearth_reply";
-    messages.push({ role: "assistant", ...x.message, tool_calls: [{ id, type: "function", function: { name: tool, arguments: JSON.stringify({ [field]: text }) }, ...x.call }] });
+    messages.push({ role: "assistant", content: null, ...x.message, tool_calls: [{ id, type: "function", function: { name: tool, arguments: JSON.stringify({ [field]: text }) }, ...x.call }] });
     messages.push({ role: "tool", tool_call_id: id, name: tool, content: JSON.stringify({ ok: true }) });
   } else {
     messages.push({ role: "assistant", content: text });
@@ -8600,27 +8670,29 @@ function appendReply(body, text) {
   return { ...body, messages };
 }
 function replyForHistory(text) {
-  return text.replace(/<(think_nya|report_nya|think|thinking)~?>[\s\S]*?<\/\1~?>/gi, "").replace(/<!--\s*<\/think>\s*-->/g, "").trim();
+  return text.replace(/<(think_nya|report_nya|think|thinking|thought)~?>[\s\S]*?<\/\1~?>/gi, "").replace(/<!--\s*<\/think>\s*-->/g, "").trim();
 }
 function withOurTools(body) {
   return [...toolsOf(body).filter((t) => !OURS.includes(t.function?.name ?? "")), checkTool(), settleTool()];
 }
 function forceTool(body, name) {
+  const keepToolConfig = "toolConfig" in body;
   return {
     ...body,
     tools: withOurTools(body),
     tool_choice: { type: "function", function: { name } },
-    toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [name] } }
+    ...keepToolConfig ? { toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [name] } } } : {}
   };
 }
 function replyTools(body) {
   const tool = replyTool(body);
   if (!tool || !isToolConversation(body)) return body;
+  const keepToolConfig = "toolConfig" in body;
   return {
     ...body,
     tools: withOurTools(body),
     tool_choice: { type: "function", function: { name: tool } },
-    toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [tool] } }
+    ...keepToolConfig ? { toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [tool] } } } : {}
   };
 }
 
@@ -8648,6 +8720,33 @@ var enabledEntries = (preset) => {
   const on = new Set(preset.order.filter((o) => o.enabled).map((o) => o.id));
   return preset.prompts.filter((p) => on.has(p.id));
 };
+function mergeEntries(target, found, role) {
+  for (const [k, v] of Object.entries(found)) {
+    target[k] = target[k] ? `${target[k]}
+
+${v}` : v;
+  }
+  if ((found.ruling || found.settle) && role) target.role ??= role;
+}
+function entriesFromPreset(preset, evalMacros) {
+  const found = {};
+  for (const p of enabledEntries(preset)) {
+    if (!MARKER.test(p.content)) continue;
+    MARKER.lastIndex = 0;
+    const out = takeEntries(evalMacros ? evalMacros(p.content) : p.content);
+    mergeEntries(found, out.found, p.role);
+  }
+  return found;
+}
+function resolveUserName(api, chat, before, fallback = "") {
+  for (let i = Math.min(before, chat.messages.length) - 1; i >= 0; i--) {
+    const m = chat.messages[i];
+    if (m.role === "user" && m.mode !== "edit" && !m.hidden && m.name) return m.name;
+  }
+  if (fallback) return fallback;
+  const persona = api.store.get("persona", chat.personaId ?? api.store.settings.personaId);
+  return persona?.name || api.store.settings.userName || "";
+}
 function presetReady(preset) {
   return enabledEntries(preset).some((p) => /<<<\|\s*hearth\s*\|\s*ruling\s*>>>/i.test(p.content));
 }
@@ -8680,7 +8779,7 @@ ${history}` }] }, SETTLE_TOOL_NAME);
       opts.trace?.(attempt > 1 ? `\u8DD1\u56E2\u7ED3\u7B97\uFF08\u91CD\u8BD5\uFF09` : "\u8DD1\u56E2\u7ED3\u7B97", body);
       const res = await api.send(body, opts.signal);
       const call = res.toolCalls.find((c) => c.function?.name === SETTLE_TOOL_NAME) ?? res.toolCalls.find((c) => /"attitudes"/.test(c.function?.arguments ?? ""));
-      const args = parseSettleArgs(call?.function?.arguments ?? res.text);
+      const args = parseSettleArgs(call?.function?.arguments || res.text);
       if (!args) throw new Error(res.toolCalls.length ? `\u6A21\u578B\u8C03\u7528\u4E86 ${res.toolCalls.map((c) => c.function?.name).join("\u3001")}\uFF0C\u6CA1\u6709\u8C03\u7528\u7ED3\u7B97\u5DE5\u5177` : "\u6A21\u578B\u6CA1\u6709\u8C03\u7528\u7ED3\u7B97\u5DE5\u5177");
       const next = structuredClone(state);
       const results = applySettleArgs(next, args, source.userName);
@@ -8697,25 +8796,68 @@ var plugin = {
   setup(api) {
     const rules = () => rulesFrom(api.config());
     const entries = /* @__PURE__ */ new Map();
+    const preExtracted = /* @__PURE__ */ new WeakMap();
+    const MAX_CACHED = 64;
     const sources = /* @__PURE__ */ new Map();
-    api.onAfterAssemble((result, ctx) => {
+    const remember = (map, key, value) => {
+      map.delete(key);
+      map.set(key, value);
+      if (map.size > MAX_CACHED) {
+        const oldest = map.keys().next().value;
+        if (oldest !== void 0) map.delete(oldest);
+      }
+    };
+    api.onBeforeAssemble((ctx) => {
+      const preset = ctx.input.preset;
+      const on = new Set(preset.order.filter((o) => o.enabled).map((o) => o.id));
+      const hasStep = preset.prompts.some((p) => {
+        if (!on.has(p.id)) return false;
+        MARKER.lastIndex = 0;
+        return MARKER.test(p.content);
+      });
+      if (!hasStep) return;
+      const macroCtx = api.macros.context({
+        user: ctx.input.userName,
+        char: ctx.input.character.name,
+        seed: ctx.input.chatId
+      });
       const found = {};
+      const prompts = preset.prompts.map((p) => {
+        if (!on.has(p.id)) return p;
+        MARKER.lastIndex = 0;
+        if (!MARKER.test(p.content)) return p;
+        MARKER.lastIndex = 0;
+        const out = takeEntries(p.content);
+        const evaluated = {};
+        for (const [k, v] of Object.entries(out.found)) {
+          evaluated[k] = api.macros.evaluate(v, macroCtx);
+        }
+        mergeEntries(found, evaluated, p.role);
+        return { ...p, content: out.rest };
+      });
+      ctx.input.preset = { ...preset, prompts };
+      preExtracted.set(ctx.input, found);
+    });
+    api.onAfterAssemble((result, ctx) => {
+      const found = { ...preExtracted.get(ctx.input) ?? {} };
       let changed = false;
       for (const part of result.parts) {
-        if (!/<<<\|\s*hearth\s*\|/i.test(part.content)) continue;
+        if (part.messageId) continue;
+        MARKER.lastIndex = 0;
+        if (!MARKER.test(part.content)) continue;
+        MARKER.lastIndex = 0;
         const out = takeEntries(part.content);
-        for (const [k, v] of Object.entries(out.found)) found[k] = found[k] ? `${found[k]}
-
-${v}` : v;
-        if (out.found.ruling || out.found.settle) found.role ??= part.role;
+        mergeEntries(found, out.found, part.role);
         part.content = out.rest;
+        part.tokens = out.rest.trim() ? estimateTokens(out.rest) + MESSAGE_OVERHEAD : 0;
         changed = true;
       }
-      if (!changed) {
-        entries.delete(ctx.chat.id);
-        return;
+      const hasFound = Object.keys(found).some((k) => k !== "role");
+      if (!ctx.input.dryRun) {
+        if (hasFound) remember(entries, ctx.chat.id, found);
+        else entries.delete(ctx.chat.id);
       }
-      entries.set(ctx.chat.id, found);
+      if (!changed) return;
       result.parts = result.parts.filter((p) => p.content.trim());
       result.messages = result.parts.map((p) => ({ role: p.role, content: p.content, ...p.name ? { name: p.name } : {} }));
       result.tokens.total = result.parts.reduce((s, p) => s + p.tokens, 0);
@@ -8735,7 +8877,7 @@ ${v}` : v;
       const role = texts.role;
       const scene = (state2, ruling2) => sceneOf({ chat, index, state: state2, characterName: ctx.character.name, userName, texts: [userText], ruling: ruling2 });
       let ruling = messageData(chat.messages[index])?.ruling;
-      if (!ruling || ruling.userText !== userText) {
+      if (!ruling || ruling.userText !== userText || Boolean(ruling.error) || passOn(chat) && ruling.skipped !== "pass") {
         if (passOn(chat)) {
           ruling = { userText, checks: [], skipped: "pass" };
         } else {
@@ -8775,25 +8917,25 @@ ${userText || "\uFF08\u6CA1\u6709\u5199\u65B0\u7684\u884C\u52A8\uFF0C\u8BA9\u526
       const content = [pass ? texts.pass || DEFAULT_PASS : rulingText(ruling), stateText(state, userName, scene(state, ruling)), texts.narrate].filter(Boolean).join("\n\n");
       const lead = pass ? texts["pass-lead"] ?? texts["narrate-lead"] : texts["narrate-lead"];
       const reply = replyTools(appendStep(body, { content, lead, role }, pass ? "pass" : "results"));
-      if (texts.settle) sources.set(chat.id, { messageId: ctx.messageId, swipeId: ctx.swipeId, body: reply, texts, userName });
+      if (texts.settle) remember(sources, chat.id, { messageId: ctx.messageId, swipeId: ctx.swipeId, body: reply, texts, userName });
       return reply;
     });
     api.onAfterReceive((ctx) => {
       const ruling = messageData(ctx.message)?.ruling;
       if (!ruling) return;
       const { text, raw } = extractSettlement(ctx.text);
-      if (ctx.finish === "error" || ctx.finish === "aborted") return raw === null ? void 0 : { text };
+      if (ctx.finish === "error" || ctx.finish === "aborted" || !text.trim() && !raw) return raw === null ? void 0 : { text };
       const index = ctx.chat.messages.findIndex((m) => m.id === ctx.message.id);
       const before = stateBefore(ctx.chat, index, ctx.character);
       if (!before) return raw === null ? void 0 : { text };
-      const userName = ctx.chat.messages.findLast((m) => m.role === "user")?.name ?? "";
+      const source = sources.get(ctx.chat.id);
+      const userName = resolveUserName(api, ctx.chat, index, source?.userName ?? "");
       const state = withAdded(before, ruling);
       state.turn += 1;
       decay(state, rules());
       const ops = [];
       if (ruling.skipped === "pass" && passOn(ctx.chat)) ops.push({ op: "set", path: ["plugins", PLUGIN_ID, "pass"], value: false });
       const path = swipePath(ctx.message.id, ctx.swipe.id);
-      const source = sources.get(ctx.chat.id);
       if (raw !== null || !source || source.messageId !== ctx.message.id || source.swipeId !== ctx.swipe.id) {
         const results = raw ? applySettlement(state, raw, userName) : [];
         const data = { state, ...raw ? { settle: { raw, results } } : {} };
@@ -8810,7 +8952,7 @@ ${userText || "\uFF08\u6CA1\u6709\u5199\u65B0\u7684\u884C\u52A8\uFF0C\u8BA9\u526
         }
       };
     });
-    api.registerAction("settle", async ({ chat, character, payload }) => {
+    api.registerAction("settle", async ({ chat, character, preset, payload }) => {
       const messageId = String(payload.messageId ?? "");
       const swipeId = String(payload.swipeId ?? "");
       const message = chat.messages.find((m) => m.id === messageId);
@@ -8818,17 +8960,20 @@ ${userText || "\uFF08\u6CA1\u6709\u5199\u65B0\u7684\u884C\u52A8\uFF0C\u8BA9\u526
       const ruling = messageData(message)?.ruling;
       if (!message || !swipe || !ruling) throw Object.assign(new Error("\u627E\u4E0D\u5230\u8FD9\u6761\u56DE\u590D\u7684\u8DD1\u56E2\u6570\u636E"), { status: 404 });
       const index = chat.messages.indexOf(message);
-      const kept = swipe.plugins?.[PLUGIN_ID]?.state;
+      const existing = swipe.plugins?.[PLUGIN_ID];
+      const kept = existing?.state;
       const before = stateBefore(chat, index, character);
       if (!kept && !before) throw Object.assign(new Error("\u8FD9\u5F20\u5361\u8FD8\u6CA1\u6709\u8DD1\u56E2\u6570\u636E"), { status: 400 });
-      const state = kept ? structuredClone(kept) : withAdded(before, ruling);
-      if (!kept) {
+      const state = before ? withAdded(before, ruling) : structuredClone(kept);
+      if (before) {
         state.turn += 1;
         decay(state, rules());
       }
       const known = sources.get(chat.id);
-      const userName = chat.messages.findLast((m) => m.role === "user")?.name ?? "";
-      const source = known && known.messageId === messageId && known.swipeId === swipeId ? known : { messageId, swipeId, userName, texts: { settle: entries.get(chat.id)?.settle ?? "" }, body: { messages: [] } };
+      const userName = resolveUserName(api, chat, index, known?.userName ?? "");
+      const macroCtx = api.macros.context({ user: userName || "User", char: character.name, seed: chat.id });
+      const settleText = entries.get(chat.id)?.settle || entriesFromPreset(preset, (t) => api.macros.evaluate(t, macroCtx)).settle || "";
+      const source = known && known.messageId === messageId && known.swipeId === swipeId ? known : { messageId, swipeId, userName, texts: { settle: settleText }, body: { messages: [] } };
       if (!source.texts.settle) throw Object.assign(new Error("\u5F53\u524D\u9884\u8BBE\u91CC\u6CA1\u6709\u8DD1\u56E2\u7684\u7ED3\u7B97\u6761\u76EE"), { status: 400 });
       const scene = sceneOf({ chat, index, state, characterName: character?.name, userName, texts: [lastUserText(chat.messages, index), swipe.content], ruling });
       const data = await settle(api, source, state, ruling, swipe.content, scene);
