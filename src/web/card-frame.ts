@@ -69,7 +69,10 @@ function frameRuntime(init: FrameInit) {
     const PAGE = init.mode === 'page';
     const realParent = window.parent;
     const w = window as any;
-    const clone = <T>(v: T): T => (v === undefined || v === null ? v : structuredClone(v));
+    const clone = <T>(v: T): T => {
+        if (v === undefined || v === null) return v;
+        try { return structuredClone(v); } catch { return JSON.parse(JSON.stringify(v)); }
+    };
 
     // --- the port ----------------------------------------------------------------------------
     const channel = new MessageChannel();
@@ -118,7 +121,7 @@ function frameRuntime(init: FrameInit) {
     const iframeEvents = { MESSAGE_IFRAME_RENDER_STARTED: 'message_iframe_render_started', MESSAGE_IFRAME_RENDER_ENDED: 'message_iframe_render_ended' };
     const eventOn = (e: string, f: Function) => { (L[e] = L[e] || []).push(f); return { stop: () => eventRemoveListener(e, f) }; };
     const eventRemoveListener = (e: string, f: Function) => { L[e] = (L[e] || []).filter(x => x !== f); };
-    const eventOnce = (e: string, f: Function) => { const wrap = (...a: unknown[]) => { eventRemoveListener(e, wrap); f(...a); }; return eventOn(e, wrap); };
+    const eventOnce = (e: string, f: Function) => { const wrap = (...a: unknown[]) => { eventRemoveListener(e, wrap); return f(...a); }; return eventOn(e, wrap); };
 
     // --- variables ---------------------------------------------------------------------------
     const resolveId = (id: unknown): number => {
@@ -149,7 +152,16 @@ function frameRuntime(init: FrameInit) {
     const ownWrites = new Set<string>();
     const replaceVariables = async (vars: Record<string, unknown>, o: VarOpts = {}) => {
         const type = o.type ?? 'chat';
-        if (type === 'message' && resolveId(o.message_id) === S.messageId) ownWrites.add(JSON.stringify(vars ?? {}));
+        if (type === 'message' && resolveId(o.message_id) === S.messageId) {
+            const serialized = JSON.stringify(vars ?? {});
+            if (serialized !== JSON.stringify(varsAt(S, S.messageId))) {
+                ownWrites.add(serialized);
+                if (ownWrites.size > 32) {
+                    const oldest = ownWrites.values().next().value;
+                    if (oldest !== undefined) ownWrites.delete(oldest);
+                }
+            }
+        }
         if (type === 'message' || type === 'chat' || type === 'global') {
             await call('replaceVariables', clone(vars ?? {}), { type, message_id: type === 'message' ? resolveId(o.message_id) : undefined });
         } else {
@@ -266,8 +278,7 @@ function frameRuntime(init: FrameInit) {
                 case 'postMessage': return (...a: [unknown, string, Transferable[]?]) => realParent.postMessage(...a);
                 case 'document': return PAGE ? document : stub;
                 case '$': case 'jQuery': return stubJq();
-                case 'window': case 'self': case 'parent': case 'frames': return facade;
-                case 'top': return window.top;
+                case 'window': case 'self': case 'parent': case 'frames': case 'top': return facade;
                 case 'innerWidth': return window.innerWidth;
                 case 'innerHeight': return window.innerHeight;
                 case 'length': return 0;
@@ -410,7 +421,7 @@ function frameRuntime(init: FrameInit) {
     };
     const context = () => ({
         name1: S.user, name2: S.char, chatId: S.chatId, characterId: S.characterId,
-        chat: S.messages.map((m, i) => ({ name: m.name, is_user: m.role === 'user', is_system: m.is_hidden, mes: m.message, swipe_id: m.swipe_id, swipes: m.swipes, variables: [m.data ?? {}], message_id: i })),
+        chat: S.messages.map((m, i) => ({ name: m.name, is_user: m.role === 'user', is_system: m.is_hidden, mes: m.message, swipe_id: m.swipe_id, swipes: m.swipes, variables: clone(m.swipes_data), message_id: i })),
         chatMetadata: { variables: clone(S.vars.chat) },
         getCurrentChatId: () => S.chatId,
         saveChat: async () => {}, saveChatDebounced: () => {}, saveMetadata: async () => {},
@@ -437,9 +448,13 @@ function frameRuntime(init: FrameInit) {
             }
             // A user message arriving is news; a reply is announced by the window when it is finished
             // (its empty placeholder appears first), and so are generation start and end.
-            if (S.lastMessageId > before.lastMessageId && S.messages[S.lastMessageId]?.role === 'user') {
-                emit(tavernEvents.MESSAGE_SENT, S.lastMessageId);
-                emit(tavernEvents.USER_MESSAGE_RENDERED, S.lastMessageId);
+            if (S.lastMessageId > before.lastMessageId) {
+                for (let i = Math.max(0, before.lastMessageId + 1); i <= S.lastMessageId; i++) {
+                    if (S.messages[i]?.role === 'user') {
+                        emit(tavernEvents.MESSAGE_SENT, i);
+                        emit(tavernEvents.USER_MESSAGE_RENDERED, i);
+                    }
+                }
             } else if (S.lastMessageId < before.lastMessageId) {
                 emit(tavernEvents.MESSAGE_DELETED, S.lastMessageId + 1);
             } else if (S.lastMessageId === before.lastMessageId && S.lastMessageId >= 0 && S.messages[S.lastMessageId]?.swipe_id !== before.messages[S.lastMessageId]?.swipe_id) {
@@ -466,18 +481,27 @@ function frameRuntime(init: FrameInit) {
         if (d?.ask) {
             void (async () => {
                 let value: unknown = null;
-                if (d.kind === 'beforeGeneration') {
-                    await emitAsync(tavernEvents.GENERATION_STARTED, d.payload?.type ?? 'normal', {}, false);
-                    await emitAsync(tavernEvents.GENERATION_AFTER_COMMANDS, d.payload?.type ?? 'normal', {}, false);
-                    const injections = [...injected.values()];
-                    for (const [id, p] of injected) if (p.once) injected.delete(id);
-                    value = { injections, answers: (L[tavernEvents.CHAT_COMPLETION_PROMPT_READY] || []).length ? ['chat_completion_prompt_ready'] : [] };
-                } else if (d.kind === 'chat_completion_prompt_ready') {
-                    const data = { chat: Array.isArray(d.payload?.messages) ? d.payload.messages : [], dryRun: false };
-                    await emitAsync(tavernEvents.CHAT_COMPLETION_PROMPT_READY, data);
-                    value = { messages: data.chat };
+                try {
+                    if (d.kind === 'beforeGeneration') {
+                        await emitAsync(tavernEvents.GENERATION_STARTED, d.payload?.type ?? 'normal', {}, false);
+                        await emitAsync(tavernEvents.GENERATION_AFTER_COMMANDS, d.payload?.type ?? 'normal', {}, false);
+                        const injections = [...injected.values()];
+                        for (const [id, p] of injected) if (p.once) injected.delete(id);
+                        value = { injections, answers: (L[tavernEvents.CHAT_COMPLETION_PROMPT_READY] || []).length ? ['chat_completion_prompt_ready'] : [] };
+                    } else if (d.kind === 'chat_completion_prompt_ready') {
+                        const data = { chat: Array.isArray(d.payload?.messages) ? d.payload.messages : [], dryRun: false };
+                        await emitAsync(tavernEvents.CHAT_COMPLETION_PROMPT_READY, data);
+                        value = { messages: data.chat };
+                    }
+                } catch (err) {
+                    console.error(err);
+                    value = null;
                 }
-                port.postMessage({ answer: d.ask, value: value === null ? null : JSON.parse(JSON.stringify(value)) });
+                let safe: unknown = null;
+                if (value !== null) {
+                    try { safe = JSON.parse(JSON.stringify(value)); } catch (err) { console.error(err); safe = null; }
+                }
+                port.postMessage({ answer: d.ask, value: safe });
             })();
             return;
         }
@@ -499,6 +523,7 @@ function frameRuntime(init: FrameInit) {
         if (buttons.length) setTimeout(showButtons, 0);
         // Tell the window once the scripts have put something visible on the page.
         let shown = false;
+        let mo: MutationObserver | null = null;
         const check = () => {
             if (shown || !document.body) return;
             for (const el of Array.from(document.body.children)) {
@@ -506,12 +531,14 @@ function frameRuntime(init: FrameInit) {
                 const r = el.getBoundingClientRect();
                 if (r.width > 8 && r.height > 8) {
                     shown = true;
+                    mo?.disconnect();
                     realParent.postMessage({ hearthFrame: ID, ui: true }, '*');
                     return;
                 }
             }
         };
-        new MutationObserver(check).observe(document, { subtree: true, childList: true, attributes: true });
+        mo = new MutationObserver(check);
+        mo.observe(document, { subtree: true, childList: true, attributes: true });
         [500, 2000, 5000].forEach(t => setTimeout(check, t));
         return;
     }
@@ -562,7 +589,15 @@ function frameRuntime(init: FrameInit) {
         if (document.body && document.body !== body) { body = document.body; ro.observe(body); }
         report();
     };
-    new MutationObserver(attach).observe(document, { subtree: true, childList: true, attributes: true });
+    let raf = 0;
+    const scheduleAttach = () => {
+        if (raf) return;
+        raf = requestAnimationFrame(() => {
+            raf = 0;
+            attach();
+        });
+    };
+    new MutationObserver(scheduleAttach).observe(document, { subtree: true, childList: true, attributes: true });
     [100, 400, 1200, 3000].forEach(t => setTimeout(attach, t));
 }
 

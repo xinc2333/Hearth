@@ -3,11 +3,18 @@ import { createPortal } from 'react-dom';
 
 import { estimateTokens } from '../../core/tokens.ts';
 import { Icon } from '../icons.tsx';
+import { getState } from '../state.ts';
+
+export function isImeEvent(e: { isComposing?: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean; keyCode?: number } }): boolean {
+    return Boolean(e.isComposing || e.nativeEvent?.isComposing || e.keyCode === 229 || e.nativeEvent?.keyCode === 229);
+}
 
 export function Avatar({ src, name, size = 32 }: { src?: string; name: string; size?: number }) {
+    const [failed, setFailed] = useState(false);
+    useEffect(() => { setFailed(false); }, [src]);
     const initial = Array.from(name.trim())[0] ?? '?';
-    return src
-        ? <img className="avatar" src={`/api/avatars/${src}`} alt="" width={size} height={size} style={{ width: size, height: size }} />
+    return src && !failed
+        ? <img className="avatar" src={`/api/avatars/${src}`} alt="" width={size} height={size} style={{ width: size, height: size }} onError={() => setFailed(true)} />
         : <span className="avatar avatar-fallback" style={{ width: size, height: size, fontSize: size * 0.42 }}>{initial}</span>;
 }
 
@@ -42,9 +49,9 @@ export function Field({ label, hint, children }: { label: string; hint?: ReactNo
     );
 }
 
-export function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label?: string }) {
+export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => void; label?: string; disabled?: boolean }) {
     return (
-        <button type="button" role="switch" aria-checked={checked} aria-label={label} className={`toggle${checked ? ' on' : ''}`} onClick={() => onChange(!checked)}>
+        <button type="button" role="switch" aria-checked={checked} aria-label={label} disabled={disabled} className={`toggle${checked ? ' on' : ''}`} onClick={() => onChange(!checked)}>
             <span />
         </button>
     );
@@ -74,7 +81,10 @@ export function Modal({ title, onClose, children, size = 'default', actions }: {
         const token = {};
         modalStack.push(token);
         const onKey = (e: KeyboardEvent) => {
+            if (isImeEvent(e)) return;
             if (e.key !== 'Escape' || modalStack[modalStack.length - 1] !== token) return;
+            // Command palette sits above modals; let it consume Escape first.
+            if (getState().paletteOpen) return;
             // A dropdown inside the dialog closes itself first.
             if ((e.target as Element | null)?.closest?.('[data-own-escape]')) return;
             e.stopPropagation();

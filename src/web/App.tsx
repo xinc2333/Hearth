@@ -49,6 +49,7 @@ export function App() {
     const reading = useReading();
     const [dragging, setDragging] = useState(false);
     const [outdated, setOutdated] = useState(false);
+    const [bootError, setBootError] = useState<string | null>(null);
     const update = useAppState(s => s.version?.update);
     const version = useAppState(s => s.version?.version);
     const waiting = update?.state === 'ready' || update?.state === 'installing';
@@ -62,8 +63,9 @@ export function App() {
         const check = () => void fetch('/api/version')
             .then(r => (r.ok ? r.json() : null))
             .then((v: VersionInfo | null) => {
-                setOutdated(!v || (Boolean(v.latest) && v.latest !== v.build));
-                if (v) setState({ version: v });
+                if (!v) return;
+                setOutdated(!v.desktop && Boolean(v.latest) && v.latest !== v.build);
+                setState({ version: v });
             })
             .catch(() => {});
         check();
@@ -86,14 +88,20 @@ export function App() {
         if (seen && seen !== version) toast(`Hearth 已更新到 ${version}`, 'success', { label: '更新了什么', run: () => window.open(releaseUrl(version), '_blank', 'noreferrer') });
     }, [version]);
 
-    useEffect(() => {
+    const loadBoot = () => {
+        setBootError(null);
         void refresh().then(boot => {
             let last: string | null = null;
             try { last = localStorage.getItem('hearth.chat'); } catch { /* ignore */ }
             if (last && boot.resources.chat.some(c => c.id === last)) void openChat(last).catch(reportError);
             if (!boot.settings.connections.length) setState({ settingsOpen: true });
-        }).catch(reportError);
-    }, []);
+        }).catch(error => {
+            setBootError((error as Error).message || String(error));
+            reportError(error);
+        });
+    };
+
+    useEffect(() => { loadBoot(); }, []);
 
     // The stylesheet only knows "light" and "dark"; "follow the system" is resolved here.
     useEffect(() => {
@@ -135,26 +143,31 @@ export function App() {
             depth++;
             setDragging(true);
         };
-        const leave = () => {
-            depth = Math.max(0, depth - 1);
+        const leave = (e: DragEvent) => {
+            depth = e.relatedTarget === null ? 0 : Math.max(0, depth - 1);
             if (!depth) setDragging(false);
         };
-        const over = (e: DragEvent) => e.preventDefault();
+        const over = (e: DragEvent) => {
+            if (e.dataTransfer?.types.includes('Files')) e.preventDefault();
+        };
+        const reset = () => { depth = 0; setDragging(false); };
         const drop = (e: DragEvent) => {
+            if (!e.dataTransfer?.types.includes('Files')) return;
             e.preventDefault();
-            depth = 0;
-            setDragging(false);
+            reset();
             if (e.dataTransfer?.files.length) void importFiles(e.dataTransfer.files);
         };
         window.addEventListener('dragenter', enter);
         window.addEventListener('dragleave', leave);
         window.addEventListener('dragover', over);
         window.addEventListener('drop', drop);
+        window.addEventListener('dragend', reset);
         return () => {
             window.removeEventListener('dragenter', enter);
             window.removeEventListener('dragleave', leave);
             window.removeEventListener('dragover', over);
             window.removeEventListener('drop', drop);
+            window.removeEventListener('dragend', reset);
         };
     }, []);
 
@@ -170,7 +183,16 @@ export function App() {
                     <CommandPalette />
                     <ConfirmDialog />
                 </>
-            ) : <div className="boot">正在启动…</div>}
+            ) : (
+                <div className="boot">
+                    {bootError ? (
+                        <div className="row" style={{ gap: 12 }}>
+                            <span>启动失败：{bootError}</span>
+                            <Button variant="primary" onClick={loadBoot}>重试</Button>
+                        </div>
+                    ) : '正在启动…'}
+                </div>
+            )}
             {dragging && <div className="drop-overlay"><div>松开即可导入角色卡或世界书</div></div>}
             {outdated && (
                 <div className="update-banner" role="alert">

@@ -57,24 +57,46 @@ export function scopeCss(css: string): string {
     let inside = '';
     let i = 0;
     while (i < src.length) {
-        const at = src.slice(i).match(/^\s*@(-webkit-)?(keyframes|font-face|import|property)\b/i);
-        // A top-level block: up to its matching brace (or the semicolon of an @import).
+        while (i < src.length && /\s/.test(src[i])) i++;
+        if (i >= src.length) break;
+        // Drop stray unmatched closing braces that could otherwise break out of `@scope { ... }`.
+        if (src[i] === '}') { i++; continue; }
+        const at = src.slice(i).match(/^@(-webkit-)?(keyframes|font-face|import|property)\b/i);
+        const atKind = at?.[2]?.toLowerCase();
+        // A top-level block: up to its matching brace (or the semicolon of an @import), respecting quoted strings.
         let depth = 0, j = i, end = -1;
+        let quote: string | null = null;
         for (; j < src.length; j++) {
             const ch = src[j];
+            if (quote) {
+                if (ch === '\\') { j++; continue; }
+                if (ch === quote) quote = null;
+                continue;
+            }
+            if (ch === '"' || ch === '\'') { quote = ch; continue; }
             if (ch === '{') depth++;
-            else if (ch === '}') { depth--; if (depth <= 0) { end = j + 1; break; } }
-            else if (ch === ';' && depth === 0 && at?.[2]?.toLowerCase() === 'import') { end = j + 1; break; }
+            else if (ch === '}') {
+                if (depth === 0) { end = j; break; }
+                depth--;
+                if (depth === 0) { end = j + 1; break; }
+            } else if (ch === ';' && depth === 0 && atKind === 'import') {
+                end = j + 1;
+                break;
+            }
         }
         if (end < 0) end = src.length;
         const block = src.slice(i, end);
-        if (at) outside.push(block.trim());
-        else inside += block;
-        i = end;
+        // Never hoist external @import unscoped into Hearth's main document.
+        if (atKind === 'import') {
+            i = end === i ? i + 1 : end;
+            continue;
+        }
+        const balanced = depth > 0 ? `${block}${'}'.repeat(depth)}` : block;
+        if (at) outside.push(balanced.trim());
+        else if (balanced.trim()) inside += `${balanced}\n`;
+        i = end === i ? i + 1 : end;
     }
-    const imports = outside.filter(b => /^@import/i.test(b));
-    const rest = outside.filter(b => !/^@import/i.test(b));
-    return [...imports, ...rest, inside.trim() ? `@scope {\n${inside.trim()}\n}` : ''].filter(Boolean).join('\n');
+    return [...outside, inside.trim() ? `@scope {\n${inside.trim()}\n}` : ''].filter(Boolean).join('\n');
 }
 
 /** Wraps quoted dialogue in spans. Quotes are matched per paragraph, so they may contain bold or italics. */
@@ -84,7 +106,7 @@ function markQuotes(root: DocumentFragment) {
     while (walker.nextNode()) {
         const node = walker.currentNode as Text;
         const parent = node.parentElement;
-        if (parent?.closest('code, pre, a') || parent?.closest(CARD_MARKUP)) continue;
+        if (parent?.closest('code, pre, a, style, svg') || parent?.closest(CARD_MARKUP)) continue;
         const block = parent?.closest(BLOCKS) ?? node;
         const list = groups.get(block);
         if (list) list.push(node);
@@ -125,9 +147,16 @@ function typeset(html: string): string {
     // Models separate paragraphs with single newlines, which markdown renders as <br> inside one
     // <p>. Split them so every paragraph gets the same spacing and indent.
     // A card's own <style> works for its whole message: moved to the top and scoped to the message.
-    const styles = Array.from(root.querySelectorAll('style'));
+    const styles = Array.from(root.querySelectorAll('style')).filter(s => s.namespaceURI !== 'http://www.w3.org/2000/svg');
     for (const style of styles) style.textContent = scopeCss(style.textContent ?? '');
     root.prepend(...styles);
+    for (const a of Array.from(root.querySelectorAll('a[href]'))) {
+        const href = a.getAttribute('href') ?? '';
+        if (/^https?:/i.test(href)) {
+            a.setAttribute('target', '_blank');
+            a.setAttribute('rel', 'noopener noreferrer');
+        }
+    }
 
     for (const p of Array.from(root.querySelectorAll('p'))) {
         if (!p.querySelector(':scope > br') || p.closest(CARD_MARKUP)) continue;
@@ -170,31 +199,38 @@ const BLOCK_OPEN = new RegExp(`^[ \\t]*<(${BLOCK_TAGS})\\b[^>]*>`, 'gim');
  * like 酒馆's markdown renderer does. Markdown would end them at the first blank line and turn the
  * indented lines after it into code. Returns the text with placeholders and the blocks.
  */
+const FENCE_SPLIT = /(```[\s\S]*?(?:```|$))/g;
+
 export function protectHtmlBlocks(markdown: string): { text: string; blocks: string[] } {
     const blocks: string[] = [];
-    let text = '';
-    let last = 0;
-    BLOCK_OPEN.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = BLOCK_OPEN.exec(markdown))) {
-        const tag = m[1].toLowerCase();
-        const tags = new RegExp(`<(/?)${tag}\\b[^>]*?(/?)>`, 'gi');
-        tags.lastIndex = m.index;
-        let depth = 0;
-        let end = -1;
-        let t: RegExpExecArray | null;
-        while ((t = tags.exec(markdown))) {
-            if (t[2]) continue;
-            depth += t[1] ? -1 : 1;
-            if (depth === 0) { end = t.index + t[0].length; break; }
+    const text = markdown.split(FENCE_SPLIT).map((chunk, idx) => {
+        if (idx % 2 === 1) return chunk;
+        let out = '';
+        let last = 0;
+        BLOCK_OPEN.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = BLOCK_OPEN.exec(chunk))) {
+            if (/\/>\s*$/.test(m[0])) continue;
+            const tag = m[1].toLowerCase();
+            const tags = new RegExp(`<(/?)${tag}\\b[^>]*?(/?)>`, 'gi');
+            tags.lastIndex = m.index;
+            let depth = 0;
+            let end = -1;
+            let t: RegExpExecArray | null;
+            while ((t = tags.exec(chunk))) {
+                if (t[2]) continue;
+                depth += t[1] ? -1 : 1;
+                if (depth === 0) { end = t.index + t[0].length; break; }
+            }
+            if (end < 0) continue;
+            out += `${chunk.slice(last, m.index)}\n\n<!--hearth-block-${blocks.length}-->\n\n`;
+            blocks.push(chunk.slice(m.index, end));
+            last = end;
+            BLOCK_OPEN.lastIndex = end;
         }
-        if (end < 0) continue;
-        text += `${markdown.slice(last, m.index)}\n\n<!--hearth-block-${blocks.length}-->\n\n`;
-        blocks.push(markdown.slice(m.index, end));
-        last = end;
-        BLOCK_OPEN.lastIndex = end;
-    }
-    return { text: text + markdown.slice(last), blocks };
+        return out + chunk.slice(last);
+    }).join('');
+    return { text, blocks };
 }
 
 function toHtml(markdown: string): string {
@@ -214,7 +250,11 @@ function toHtml(markdown: string): string {
 
 /** Readable characters in a message: what the reader sees, without code blocks, tags or spaces. */
 export function countChars(text: string): number {
-    return text.replace(/```[\s\S]*?(?:```|$)/g, '').replace(/<[^>]+>/g, '').replace(/[\s*_#>`~-]+/g, '').length;
+    return text
+        .replace(/```[\s\S]*?(?:```|$)/g, '')
+        .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+        .replace(/<[^>]+>/g, '')
+        .replace(/[\s*_#>`~-]+/g, '').length;
 }
 
 /** `frames`: render HTML documents in sandboxed frames (the 酒馆助手 plugin is on); otherwise they stay code. */

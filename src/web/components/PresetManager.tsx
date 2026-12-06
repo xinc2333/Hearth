@@ -30,6 +30,7 @@ function EntryEditor({ entry, onSave }: { entry: PromptEntry; onSave: (ops: Op[]
     const [role, setRole] = useState<Role>(entry.role);
     const [mode, setMode] = useState(entry.injection.mode);
     const [depth, setDepth] = useState(entry.injection.depth);
+    const [saving, setSaving] = useState(false);
     const base = ['prompts', `@${entry.id}`];
     const ops: Op[] = [];
     if (content !== entry.content) ops.push({ op: 'set', path: [...base, 'content'], value: content });
@@ -39,6 +40,11 @@ function EntryEditor({ entry, onSave }: { entry: PromptEntry; onSave: (ops: Op[]
     if (entry.marker) {
         return <div className="entry-detail muted small">这是内置位置，内容由角色卡、世界书或聊天记录自动填入，只能开关。</div>;
     }
+    const save = async () => {
+        if (saving || !ops.length) return;
+        setSaving(true);
+        try { await onSave(ops); } finally { setSaving(false); }
+    };
     return (
         <div className="entry-detail" data-unsaved={ops.length ? '' : undefined}>
             <LongText label={entry.name || '条目内容'} minRows={4} value={content} onChange={setContent} />
@@ -55,8 +61,8 @@ function EntryEditor({ entry, onSave }: { entry: PromptEntry; onSave: (ops: Op[]
             </div>
             {ops.length > 0 && (
                 <div className="row-end">
-                    <Button variant="ghost" onClick={() => { setContent(entry.content); setRole(entry.role); setMode(entry.injection.mode); setDepth(entry.injection.depth); }}>还原</Button>
-                    <Button variant="primary" onClick={() => void onSave(ops)}>保存</Button>
+                    <Button variant="ghost" disabled={saving} onClick={() => { setContent(entry.content); setRole(entry.role); setMode(entry.injection.mode); setDepth(entry.injection.depth); }}>还原</Button>
+                    <Button variant="primary" disabled={saving} onClick={() => void save()}>{saving ? '保存中…' : '保存'}</Button>
                 </div>
             )}
         </div>
@@ -73,17 +79,34 @@ export function PresetManager() {
     const [openId, setOpenId] = useState<string | null>(null);
     const [filter, setFilter] = useState('');
     const fileRef = useRef<HTMLInputElement>(null);
+    const loadedKey = useRef('');
     const viewId = selectedId ?? activeId;
+    const viewUpdatedAt = presets.find(p => p.id === viewId)?.updatedAt;
 
     useEffect(() => {
         setOpenId(null);
-        if (viewId) void api.get<Preset>('preset', viewId).then(setPreset).catch(reportError);
-        else setPreset(null);
     }, [viewId]);
+    useEffect(() => {
+        if (!viewId) { loadedKey.current = ''; setPreset(null); return; }
+        const key = `${viewId}:${viewUpdatedAt ?? ''}`;
+        if (loadedKey.current === key) return;
+        let live = true;
+        void api.get<Preset>('preset', viewId).then(p => {
+            if (!live) return;
+            loadedKey.current = `${p.id}:${p.updatedAt}`;
+            setPreset(p);
+        }).catch(reportError);
+        return () => { live = false; };
+    }, [viewId, viewUpdatedAt]);
 
     const apply = async (ops: Op[], reason: string) => {
         if (!preset || !ops.length) return;
-        setPreset(await change<Preset>('preset', preset.id, ops, reason));
+        const next = await change<Preset>('preset', preset.id, ops, reason);
+        loadedKey.current = `${next.id}:${next.updatedAt}`;
+        setPreset(next);
+        void refresh().catch(() => {});
+        const chatId = getState().activeChatId;
+        if (chatId && next.id === activeId) void reloadContext(chatId).catch(() => {});
     };
 
     const importPreset = async (files: FileList) => {
@@ -127,7 +150,8 @@ export function PresetManager() {
             .filter((r): r is { order: typeof r.order; prompt: PromptEntry } => Boolean(r.prompt));
     }, [preset]);
     const enabledCount = rows.filter(r => r.order.enabled).length;
-    const visible = filter ? rows.filter(r => r.prompt.name.includes(filter) || r.prompt.content.includes(filter)) : rows;
+    const q = filter.trim().toLowerCase();
+    const visible = q ? rows.filter(r => r.prompt.name.toLowerCase().includes(q) || r.prompt.content.toLowerCase().includes(q)) : rows;
 
     const toggle = (id: string, on: boolean) => {
         const row = rows.find(r => r.order.id === id);
@@ -147,9 +171,10 @@ export function PresetManager() {
         void apply(ops, `${on ? '启用' : '停用'}「${row.prompt.name}」`).catch(reportError);
     };
 
-    const num = (path: string[], value: string) => {
+    const num = (path: string[], value: string, current: number) => {
+        if (!value.trim()) return;
         const n = Number(value);
-        if (Number.isFinite(n)) void apply([{ op: 'set', path, value: n }], '调整预设参数').catch(reportError);
+        if (Number.isFinite(n) && n !== current) void apply([{ op: 'set', path, value: n }], '调整预设参数').catch(reportError);
     };
 
     return (
@@ -177,10 +202,10 @@ export function PresetManager() {
             {preset && (
                 <>
                     <div className="grid-fields four">
-                        <label>温度<input type="number" step={0.05} defaultValue={preset.sampling.temperature} key={`t${preset.id}${preset.updatedAt}`} onBlur={e => num(['sampling', 'temperature'], e.target.value)} /></label>
-                        <label>Top P<input type="number" step={0.01} defaultValue={preset.sampling.topP} key={`p${preset.id}${preset.updatedAt}`} onBlur={e => num(['sampling', 'topP'], e.target.value)} /></label>
-                        <label>上下文长度<input type="number" defaultValue={preset.context.maxContext} key={`c${preset.id}${preset.updatedAt}`} onBlur={e => num(['context', 'maxContext'], e.target.value)} /></label>
-                        <label>回复长度<input type="number" defaultValue={preset.context.maxTokens} key={`m${preset.id}${preset.updatedAt}`} onBlur={e => num(['context', 'maxTokens'], e.target.value)} /></label>
+                        <label>温度<input type="number" step={0.05} defaultValue={preset.sampling.temperature} key={`t${preset.id}${preset.updatedAt}`} onBlur={e => num(['sampling', 'temperature'], e.target.value, preset.sampling.temperature)} /></label>
+                        <label>Top P<input type="number" step={0.01} defaultValue={preset.sampling.topP} key={`p${preset.id}${preset.updatedAt}`} onBlur={e => num(['sampling', 'topP'], e.target.value, preset.sampling.topP)} /></label>
+                        <label>上下文长度<input type="number" defaultValue={preset.context.maxContext} key={`c${preset.id}${preset.updatedAt}`} onBlur={e => num(['context', 'maxContext'], e.target.value, preset.context.maxContext)} /></label>
+                        <label>回复长度<input type="number" defaultValue={preset.context.maxTokens} key={`m${preset.id}${preset.updatedAt}`} onBlur={e => num(['context', 'maxTokens'], e.target.value, preset.context.maxTokens)} /></label>
                     </div>
                     <label className="check-row">
                         <Toggle checked={preset.context.stream} onChange={v => void apply([{ op: 'set', path: ['context', 'stream'], value: v }], v ? '开启流式输出' : '关闭流式输出').catch(reportError)} />
@@ -217,7 +242,7 @@ export function PresetManager() {
                                         <IconButton icon={open ? 'chevron' : 'edit'} label={open ? '收起' : '查看 / 编辑'} size={14} onClick={() => setOpenId(open ? null : prompt.id)} />
                                     </div>
                                     {open && (
-                                        <EntryEditor key={prompt.id + preset.updatedAt} entry={prompt}
+                                        <EntryEditor key={prompt.id} entry={prompt}
                                             onSave={ops => apply(ops, `编辑「${prompt.name}」`).then(() => toast('已保存', 'success')).catch(reportError)} />
                                     )}
                                 </div>

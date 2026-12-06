@@ -20,7 +20,7 @@ export async function importFiles(files: FileList | File[]) {
             toast(`${file.name}：${(error as Error).message}`, 'error');
         }
     }
-    await refresh();
+    await refresh().catch(reportError);
 }
 
 /** Opens the system file picker for cards and lorebooks (a preset is taken too). */
@@ -45,6 +45,7 @@ export const chatPreview = (chat: Summary) => chat.preview?.replace(/[*_#>`]/g, 
 export function Sidebar() {
     const boot = useAppState(s => s.boot);
     const activeChatId = useAppState(s => s.activeChatId);
+    const streamingChatId = useAppState(s => s.streaming?.chatId ?? null);
     const open = useAppState(s => s.sidebarOpen);
     const [query, setQuery] = useState('');
     const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -60,8 +61,9 @@ export function Sidebar() {
     if (!open) return null;
 
     const activeCharacterId = boot?.resources.chat.find(c => c.id === activeChatId)?.characterId;
+    const q = query.trim().toLowerCase();
     const characters = (boot?.resources.character ?? [])
-        .filter(c => !query || c.name.toLowerCase().includes(query.toLowerCase()) || c.tags?.some(t => t.includes(query)))
+        .filter(c => !q || c.name.toLowerCase().includes(q) || c.tags?.some(t => t.toLowerCase().includes(q)))
         .sort((a, b) => {
             const la = chatsByCharacter[a.id]?.[0]?.updatedAt ?? a.updatedAt;
             const lb = chatsByCharacter[b.id]?.[0]?.updatedAt ?? b.updatedAt;
@@ -128,7 +130,7 @@ export function Sidebar() {
                                             <div key={chat.id} className={`chat-row${chat.id === activeChatId ? ' active' : ''}`}>
                                                 <button className="chat-open" onClick={() => void openChat(chat.id).catch(reportError)}>
                                                     <span className="chat-preview">{chatPreview(chat)}</span>
-                                                    <span className="chat-meta">{chat.branch ? `分支自第 ${chat.branch.index} 条 · ` : ''}{timeAgo(chat.updatedAt)} · {chat.messages} 条</span>
+                                                    <span className="chat-meta">{chat.id === streamingChatId ? <><span className="pulse" />正在生成 · </> : ''}{chat.branch ? `分支自第 ${chat.branch.index} 条 · ` : ''}{timeAgo(chat.updatedAt)} · {chat.messages} 条</span>
                                                 </button>
                                                 <IconButton icon="trash" label="删除这段对话" size={13} tone="danger" onClick={() => void removeChat(chat)} />
                                             </div>

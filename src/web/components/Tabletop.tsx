@@ -13,7 +13,7 @@ import {
 } from '../../plugins/tabletop/sheet.ts';
 import { api } from '../api.ts';
 import { Icon } from '../icons.tsx';
-import { change, changeChat, pluginAction, refresh, reportError, toast } from '../state.ts';
+import { change, changeChat, getState, pluginAction, refresh, reloadContext, reportError, toast, useAppState } from '../state.ts';
 import { AutoTextarea, Button, Empty, Field } from './common.tsx';
 
 /** Live 跑团 progress while a reply is being prepared. */
@@ -67,7 +67,7 @@ export function CheckBar({ message, live }: { message: ChatMessage; live?: Table
         <div className="checks">
             {judging && <div className="check-status"><span className="pulse" />{live?.round && live.round > 1 ? `正在裁定（第 ${live.round} 次）…` : '正在裁定…'}</div>}
             {skipped === 'pass' && <div className="check-status"><Icon name="dice" size={13} />本轮检定绝对通过</div>}
-            {ruling?.error && !live && <div className="check-status muted"><Icon name="dice" size={13} />裁定没有完成，这一轮按没有检定写</div>}
+            {ruling?.error && !live && <div className="check-status muted" title={ruling.error}><Icon name="dice" size={13} />裁定没有完成，这一轮按没有检定写（{ruling.error}）</div>}
             {open.map((c, i) => <CheckChip key={i} check={c} />)}
             {(reveal ? hidden : []).map((c, i) => <CheckChip key={`h${i}`} check={c} />)}
             {hidden.length > 0 && (
@@ -90,11 +90,21 @@ const STALE_MS = 4 * 60 * 1000;
 export function SettleNote({ chat, message }: { chat: Chat; message: ChatMessage }) {
     const [open, setOpen] = useState(false);
     const [retrying, setRetrying] = useState(false);
+    const [, setTick] = useState(0);
     const data = swipeData(message);
     const settle = data?.settle;
+    const pendingAt = settle?.status === 'pending' ? (settle.at ?? 0) : null;
+    useEffect(() => {
+        if (pendingAt === null) return;
+        const left = STALE_MS - (Date.now() - pendingAt);
+        if (left <= 0) return;
+        const timer = window.setTimeout(() => setTick(t => t + 1), left + 250);
+        return () => window.clearTimeout(timer);
+    }, [pendingAt]);
     if (!messageData(message)?.ruling || !settle) return null;
     const swipe = message.swipes[message.activeSwipe];
     const retry = () => {
+        if (!swipe) return;
         setRetrying(true);
         void pluginAction(chat.id, 'tabletop', 'settle', { messageId: message.id, swipeId: swipe.id })
             .then(() => toast('已重新结算', 'success'))
@@ -115,26 +125,37 @@ export function SettleNote({ chat, message }: { chat: Chat; message: ChatMessage
         );
     }
     const done = settle.results.filter(r => r.ok);
-    if (!done.length) return null;
+    const skipped = settle.results.filter(r => !r.ok);
+    if (!done.length && !skipped.length) return null;
     const mine = done.filter(r => r.who === PROTAGONIST && (r.kind === 'status' || r.kind === 'growth'));
     const remember = [...new Set(done.filter(r => r.kind === 'attitude' && r.who).map(r => r.who as string))];
     const rest = done.filter(r => !mine.includes(r));
+    const lines = [...rest.map(r => r.text), ...skipped.map(r => `${r.text}（未生效）`)];
     return (
-        <div className="settle-note">
+        <div className={`settle-note${!done.length ? ' muted' : ''}`}>
             {mine.length > 0 && <span className="settle-mine">{mine.map(r => r.text.replace(`${PROTAGONIST}：`, '')).join('；')}</span>}
-            {rest.length > 0 && (
+            {lines.length > 0 && (
                 <button type="button" className="link settle-more" onClick={() => setOpen(!open)} aria-expanded={open} title="点一下查看具体变化">
-                    {open ? '收起' : remember.length ? `${remember.join('、')}记住了这件事` : '还有一些变化'}
+                    {open ? '收起' : !done.length ? `有 ${skipped.length} 条结算未生效` : remember.length ? `${remember.join('、')}记住了这件事` : '还有一些变化'}
                 </button>
             )}
-            {open && <ul className="settle-list">{rest.map((r, i) => <li key={i}>{r.text}</li>)}</ul>}
+            {open && <ul className="settle-list">{lines.map((text, i) => <li key={i}>{text}</li>)}</ul>}
         </div>
     );
 }
 
-/** Hides the settlement block while the reply is still streaming. */
-export function hideSettlement(text: string): string {
-    return text.replace(/<结算>[\s\S]*?(?:<\/结算>|$)/g, '');
+/** Hides the settlement block while the reply is still streaming (when 跑团 is active). */
+export function hideSettlement(text: string, active = true): string {
+    if (!active || !text.includes('<结算>')) return text;
+    const hidden: string[] = [];
+    const masked = text.replace(/<(think|thought|thinking)\b[^>]*>[\s\S]*?<\/\1>/gi, m => {
+        hidden.push(m);
+        return `\u0000TT${hidden.length - 1}\u0000`;
+    });
+    const cleaned = masked
+        .replace(/<结算>[\s\S]*?<\/结算>/g, '')
+        .replace(/(?:^|\n)[ \t]*<结算>[\s\S]*$/, '');
+    return hidden.length ? cleaned.replace(/\u0000TT(\d+)\u0000/g, (_, i) => hidden[Number(i)]) : cleaned;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -220,50 +241,78 @@ function presetStatus(preset: Preset): 'ready' | 'old' | 'missing' {
  * older entries, adds the 结算 entry and updates the entries Hearth added itself.
  */
 function PresetNotice({ presetId }: { presetId: string }) {
+    const presetUpdatedAt = useAppState(s => s.boot?.resources.preset.find(p => p.id === presetId)?.updatedAt);
     const [preset, setPreset] = useState<Preset | null>(null);
-    const load = () => void api.get<Preset>('preset', presetId).then(setPreset).catch(() => setPreset(null));
-    useEffect(load, [presetId]);
+    const [busy, setBusy] = useState(false);
+    useEffect(() => {
+        let live = true;
+        void api.get<Preset>('preset', presetId)
+            .then(p => { if (live) setPreset(p); })
+            .catch(() => { if (live) setPreset(null); });
+        return () => { live = false; };
+    }, [presetId, presetUpdatedAt]);
     if (!preset) return null;
     const status = presetStatus(preset);
     if (status === 'ready') return null;
     const add = async () => {
-        const template = preset.prompts.find(p => !p.marker);
-        const ops = TABLETOP_ENTRIES.flatMap(e => {
-            const id = `hearth-tabletop-${e.kind}`;
-            const own = preset.prompts.some(p => p.id === id);
-            // An entry for this step that the user or an adapted preset brought stays as it is.
-            if (!own && preset.prompts.some(p => entryMarker(e.kind).test(p.content))) return [];
-            const entry: PromptEntry = {
-                id, name: e.name, role: 'system', content: e.content, marker: false, builtin: false,
-                injection: template?.injection ?? { mode: 'relative', depth: 4, order: 100 }, triggers: [], forbidOverrides: false,
-            };
-            return [
-                own ? { op: 'set' as const, path: ['prompts', `@${id}`], value: entry } : { op: 'insert' as const, path: ['prompts'], value: entry },
-                preset.order.some(o => o.id === id) ? { op: 'set' as const, path: ['order', `@${id}`, 'enabled'], value: true } : { op: 'insert' as const, path: ['order'], value: { id, enabled: true } },
-            ];
-        });
-        await change('preset', preset.id, ops, status === 'old' ? '更新跑团条目' : '加上跑团条目');
-        await refresh();
-        load();
-        toast(status === 'old' ? '已更新跑团条目，之后每轮回复后单独结算' : '已把跑团条目加到当前预设末尾，可以在预设里查看和修改', 'success');
+        setBusy(true);
+        try {
+            const template = preset.prompts.find(p => !p.marker);
+            const ops = TABLETOP_ENTRIES.flatMap(e => {
+                const id = `hearth-tabletop-${e.kind}`;
+                const own = preset.prompts.some(p => p.id === id);
+                // Keep a user/adapted entry's wording intact, but switch it on if it is currently disabled.
+                const existing = !own ? preset.prompts.find(p => entryMarker(e.kind).test(p.content)) : undefined;
+                if (existing) {
+                    const order = preset.order.find(o => o.id === existing.id);
+                    if (order?.enabled) return [];
+                    return [order
+                        ? { op: 'set' as const, path: ['order', `@${existing.id}`, 'enabled'], value: true }
+                        : { op: 'insert' as const, path: ['order'], value: { id: existing.id, enabled: true } }];
+                }
+                const entry: PromptEntry = {
+                    id, name: e.name, role: 'system', content: e.content, marker: false, builtin: false,
+                    injection: template?.injection ?? { mode: 'relative', depth: 4, order: 100 }, triggers: [], forbidOverrides: false,
+                };
+                return [
+                    own ? { op: 'set' as const, path: ['prompts', `@${id}`], value: entry } : { op: 'insert' as const, path: ['prompts'], value: entry },
+                    preset.order.some(o => o.id === id) ? { op: 'set' as const, path: ['order', `@${id}`, 'enabled'], value: true } : { op: 'insert' as const, path: ['order'], value: { id, enabled: true } },
+                ];
+            });
+            if (!ops.length) return;
+            const updated = await change<Preset>('preset', preset.id, ops, status === 'old' ? '更新跑团条目' : '加上跑团条目');
+            setPreset(updated);
+            await refresh();
+            const chatId = getState().activeChatId;
+            if (chatId) await reloadContext(chatId).catch(() => {});
+            toast(status === 'old' ? '已更新跑团条目，之后每轮回复后单独结算' : '已把跑团条目加到当前预设末尾，可以在预设里查看和修改', 'success');
+        } finally {
+            setBusy(false);
+        }
     };
     return (
         <div className="notice small tt-notice">
             {status === 'missing'
                 ? <span>当前预设「{preset.name}」里没有跑团条目，跑团不会启动。</span>
                 : <span>当前预设的跑团条目是旧版的：结算写在回复末尾，模型容易漏写。更新后，每轮回复之后单独结算。</span>}
-            <Button variant="primary" onClick={() => void add().catch(reportError)}>{status === 'missing' ? '加到当前预设' : '更新跑团条目'}</Button>
+            <Button variant="primary" disabled={busy} onClick={() => void add().catch(reportError)}>{busy ? '处理中…' : status === 'missing' ? '加到当前预设' : '更新跑团条目'}</Button>
         </div>
     );
 }
 
 export function TabletopTab({ chat, userName, presetId }: { chat: Chat; userName: string; presetId?: string }) {
+    const charUpdatedAt = useAppState(s => s.boot?.resources.character.find(c => c.id === chat.characterId)?.updatedAt);
     const [character, setCharacter] = useState<Character | null>(null);
     const [reveal, setReveal] = useState(false);
     const [editing, setEditing] = useState<string | null>(null);
+    const [saving, setSaving] = useState(false);
     useEffect(() => {
-        void api.get<Character>('character', chat.characterId).then(setCharacter).catch(() => setCharacter(null));
-    }, [chat.characterId]);
+        let live = true;
+        void api.get<Character>('character', chat.characterId)
+            .then(c => { if (live) setCharacter(c); })
+            .catch(() => { if (live) setCharacter(null); });
+        return () => { live = false; };
+    }, [chat.characterId, charUpdatedAt]);
     const state = stateBefore(chat, chat.messages.length, character);
     const fromCard = cardSheet(character);
     if (!state) {
@@ -275,8 +324,14 @@ export function TabletopTab({ chat, userName, presetId }: { chat: Chat; userName
         );
     }
     const save = async (next: TabletopState, note: string) => {
-        await changeChat(chat.id, [{ op: 'set', path: stateTarget(chat), value: next }], note);
-        toast('已保存跑团数据，可以在「历史」里撤销', 'success');
+        setSaving(true);
+        try {
+            await changeChat(chat.id, [{ op: 'set', path: stateTarget(chat), value: next }], note);
+            setEditing(null);
+            toast('已保存跑团数据，可以在「历史」里撤销', 'success');
+        } finally {
+            setSaving(false);
+        }
     };
     const others = Object.keys(state.characters).filter(n => n !== PROTAGONIST);
     const theirs = state.relations.map((r, i) => ({ r, i }));
@@ -296,38 +351,40 @@ export function TabletopTab({ chat, userName, presetId }: { chat: Chat; userName
                 <Field label="跑团数据（YAML）" hint="态度改过的线会成为长期态度；保存后从这一轮开始生效">
                     <AutoTextarea className="mono" data-unsaved={editing !== sheetToYaml(state) ? '' : undefined} value={editing} minRows={12} maxHeight={Math.round(window.innerHeight * 0.65)} spellCheck={false} onChange={e => setEditing(e.target.value)} />
                     <div className="row-end">
-                        {fromCard && <Button variant="ghost" onClick={() => void save({ ...stateFromSheet(fromCard), turn: state.turn, log: state.log }, '从卡片重新载入跑团数据').then(() => setEditing(null)).catch(reportError)}>从卡片重新载入</Button>}
+                        {fromCard && <Button variant="ghost" disabled={saving} onClick={() => void save({ ...stateFromSheet(fromCard), turn: state.turn, log: state.log }, '从卡片重新载入跑团数据').catch(reportError)}>从卡片重新载入</Button>}
                         <span className="grow" />
-                        <Button variant="primary" onClick={() => {
+                        <Button variant="primary" disabled={saving} onClick={() => {
                             try {
                                 const next = applyYamlEdit(state, editing);
-                                void save(next, '手动修改跑团数据').then(() => setEditing(null)).catch(reportError);
+                                void save(next, '手动修改跑团数据').catch(reportError);
                             } catch (error) {
                                 reportError(error);
                             }
-                        }}>保存</Button>
+                        }}>{saving ? '保存中…' : '保存'}</Button>
                     </div>
                 </Field>
             ) : (
                 <>
                     {state.characters[PROTAGONIST] && <CharacterCard name={PROTAGONIST} state={state} exact userName={userName} />}
-                    {others.length > 0 && <Field label="其他角色">{others.map(n => <CharacterCard key={n} name={n} state={state} exact={reveal} userName={userName} />)}</Field>}
-                    {reveal && theirs.length > 0 && <Field label="他们对你的态度">{theirs.map(({ i }) => <RelationCard key={i} state={state} index={i} />)}</Field>}
+                    {others.length > 0 && <div className="field"><span className="field-label">其他角色</span>{others.map(n => <CharacterCard key={n} name={n} state={state} exact={reveal} userName={userName} />)}</div>}
+                    {reveal && theirs.length > 0 && <div className="field"><span className="field-label">他们对你的态度</span>{theirs.map(({ i }) => <RelationCard key={i} state={state} index={i} />)}</div>}
                     {reveal && state.bonds.length > 0 && (
-                        <Field label="角色之间">
+                        <div className="field">
+                            <span className="field-label">角色之间</span>
                             {state.bonds.map((b, i) => (
                                 <div key={i} className="tt-card">
                                     <div className="tt-card-head"><span className="tt-name">{b.between[0]} 与 {b.between[1]}</span><span className="tt-words">{b.text}</span></div>
                                     {b.reasons.length > 0 && <ul className="tt-reasons">{b.reasons.slice().reverse().map((x, j) => <li key={j}>{x.text}</li>)}</ul>}
                                 </div>
                             ))}
-                        </Field>
+                        </div>
                     )}
                     {!reveal && hiddenCount > 0 && <p className="muted small">他们对你的态度和彼此之间的关系藏着，点「揭开」查看。</p>}
                     {log.length > 0 && (
-                        <Field label="变化记录">
+                        <div className="field">
+                            <span className="field-label">变化记录</span>
                             <ul className="tt-log">{log.slice().reverse().slice(0, 40).map((l, i) => <li key={i}><span className="muted">第 {l.turn} 轮</span> {l.text}</li>)}</ul>
-                        </Field>
+                        </div>
                     )}
                 </>
             )}

@@ -125,6 +125,8 @@ export function toast(text: string, tone: Toast['tone'] = 'info', action?: Toast
 
 /** Asks before something that cannot be undone from the history panel. */
 export function confirmAction(request: Omit<ConfirmRequest, 'resolve'>): Promise<boolean> {
+    const prev = state.confirm;
+    if (prev) prev.resolve(false);
     return new Promise(resolve => setState({
         confirm: { ...request, resolve: ok => { setState({ confirm: null }); resolve(ok); } },
     }));
@@ -166,15 +168,21 @@ export function useReading(): ReadingSettings {
     return useMemo(() => ({ ...DEFAULT_READING, ...saved }), [saved]);
 }
 
+let pendingReading: ReadingSettings | null = null;
 let readingTimer = 0;
 export function setReading(patch: Partial<ReadingSettings>) {
     const boot = state.boot;
     if (!boot) return;
     const reading = { ...DEFAULT_READING, ...boot.settings.reading, ...patch };
+    pendingReading = reading;
     setState({ boot: { ...boot, settings: { ...boot.settings, reading } } });
     // Sliders fire continuously; save once they settle.
     window.clearTimeout(readingTimer);
-    readingTimer = window.setTimeout(() => void api.saveSettings({ reading }).catch(reportError), 400);
+    readingTimer = window.setTimeout(() => {
+        const target = pendingReading;
+        pendingReading = null;
+        if (target) void api.saveSettings({ reading: target }).catch(reportError);
+    }, 400);
 }
 
 export function reportError(error: unknown) {
@@ -187,19 +195,79 @@ export function reportError(error: unknown) {
 
 export async function refresh() {
     const boot = await api.bootstrap();
-    setState({ boot });
-    return boot;
+    // Preserve in-flight debounced reading slider tweaks while saving.
+    const next = pendingReading ? { ...boot, settings: { ...boot.settings, reading: pendingReading } } : boot;
+    setState({ boot: next });
+    return next;
+}
+
+const openSeq = new Map<string, number>();
+let pollTimer = 0;
+let pollingChatId: string | null = null;
+const liveStreams = new Set<string>();
+
+function hasPendingSettle(chat: Chat | undefined): boolean {
+    const last = chat?.messages.findLast(m => m.role === 'assistant' && m.mode !== 'edit');
+    const swipe = last?.swipes[last.activeSwipe];
+    const settle = (swipe?.plugins?.tabletop as { settle?: { status?: string; at?: number } } | undefined)?.settle;
+    return settle?.status === 'pending' && Date.now() - (settle.at ?? 0) < 4 * 60_000;
+}
+
+/** Lightly polls a chat when the server is still running a generation or follow-up after a reload / dropped SSE. */
+function scheduleRecoveryPoll(chatId: string) {
+    if (pollingChatId === chatId && pollTimer) return;
+    window.clearTimeout(pollTimer);
+    pollingChatId = chatId;
+    const tick = async () => {
+        pollTimer = 0;
+        if (getState().activeChatId !== chatId || liveStreams.has(chatId)) {
+            pollingChatId = null;
+            return;
+        }
+        try {
+            const [chat, context] = await Promise.all([api.get<Chat>('chat', chatId), api.context(chatId)]);
+            if (liveStreams.has(chatId)) { pollingChatId = null; return; }
+            setState(s => {
+                const prev = s.chats[chatId];
+                const newer = !prev || chat.updatedAt >= prev.updatedAt;
+                return {
+                    ...(newer ? { chats: { ...s.chats, [chatId]: chat } } : {}),
+                    contexts: { ...s.contexts, [chatId]: context },
+                };
+            });
+            if (context.busy || context.following || hasPendingSettle(chat)) {
+                pollTimer = window.setTimeout(() => void tick(), 2500);
+            } else {
+                pollingChatId = null;
+                void api.lastPrompt(chatId).then(p => { if (p) setState(s => ({ prompts: { ...s.prompts, [chatId]: p } })); }).catch(() => {});
+                void refresh().catch(() => {});
+            }
+        } catch {
+            pollingChatId = null;
+        }
+    };
+    pollTimer = window.setTimeout(() => void tick(), 2000);
 }
 
 export async function openChat(chatId: string) {
     setState({ activeChatId: chatId });
     try { localStorage.setItem('hearth.chat', chatId); } catch { /* ignore */ }
+    const seq = (openSeq.get(chatId) ?? 0) + 1;
+    openSeq.set(chatId, seq);
     const [chat, context, prompt] = await Promise.all([api.get<Chat>('chat', chatId), api.context(chatId), api.lastPrompt(chatId)]);
-    setState(s => ({
-        chats: { ...s.chats, [chatId]: chat },
-        contexts: { ...s.contexts, [chatId]: context },
-        prompts: prompt ? { ...s.prompts, [chatId]: prompt } : s.prompts,
-    }));
+    if (openSeq.get(chatId) !== seq) return;
+    setState(s => {
+        const prev = s.chats[chatId];
+        const keepPrev = prev && liveStreams.has(chatId) && prev.updatedAt > chat.updatedAt;
+        return {
+            chats: keepPrev ? s.chats : { ...s.chats, [chatId]: chat },
+            contexts: { ...s.contexts, [chatId]: context },
+            prompts: prompt ? { ...s.prompts, [chatId]: prompt } : s.prompts,
+        };
+    });
+    if (!liveStreams.has(chatId) && (context.busy || context.following || hasPendingSettle(chat))) {
+        scheduleRecoveryPoll(chatId);
+    }
 }
 
 export async function reloadContext(chatId: string) {
@@ -229,11 +297,28 @@ export async function setControl(chatId: string, id: string, value: unknown) {
 }
 
 export async function deleteChat(chatId: string) {
-    await api.remove('chat', chatId);
-    if (getState().activeChatId === chatId) {
-        setState({ activeChatId: null, inspector: null });
-        try { localStorage.removeItem('hearth.chat'); } catch { /* ignore */ }
+    if (getState().streaming?.chatId === chatId) {
+        await stopGeneration().catch(() => {});
     }
+    await api.remove('chat', chatId);
+    setState(s => {
+        const chats = { ...s.chats };
+        const contexts = { ...s.contexts };
+        const prompts = { ...s.prompts };
+        delete chats[chatId];
+        delete contexts[chatId];
+        delete prompts[chatId];
+        return {
+            chats,
+            contexts,
+            prompts,
+            ...(s.activeChatId === chatId ? { activeChatId: null, inspector: null } : {}),
+        };
+    });
+    try {
+        localStorage.removeItem(`hearth.draft.${chatId}`);
+        if (localStorage.getItem('hearth.chat') === chatId) localStorage.removeItem('hearth.chat');
+    } catch { /* ignore */ }
     await refresh();
 }
 
@@ -252,13 +337,27 @@ export async function change<T>(kind: ResourceKind, id: string, ops: Op[], reaso
     return resource;
 }
 
-export async function runGeneration(chatId: string, type: GenerationKind, text?: string) {
-    if (getState().streaming) return;
+let preJobCancel: (() => void) | null = null;
+
+/** Starts a turn generation. Returns `true` once accepted by the server (`job` event received). */
+export async function runGeneration(chatId: string, type: GenerationKind, text?: string): Promise<boolean> {
+    if (getState().streaming) return false;
     setState({ streaming: { chatId, kind: type, prefix: '', text: '', reasoning: '' } });
+    liveStreams.add(chatId);
     // Once the reply is final, late callbacks (a queued frame, the early chat fetch) must not
     // bring the "generating" state back.
     let finished = false;
     let frame = 0;
+    let jobStarted = false;
+    let gotTerminal = false;
+    let earlyFetched = false;
+    let localCancelled = false;
+    let seenWarnings = 0;
+    const fetchAbort = new AbortController();
+    preJobCancel = () => {
+        localCancelled = true;
+        fetchAbort.abort();
+    };
     let pending: Streaming = { chatId, kind: type, prefix: '', text: '', reasoning: '' };
     const flush = () => {
         frame = 0;
@@ -267,39 +366,54 @@ export async function runGeneration(chatId: string, type: GenerationKind, text?:
     const finish = (message?: ChatMessage) => {
         if (finished) return;
         finished = true;
+        preJobCancel = null;
         if (frame) cancelAnimationFrame(frame);
         setState(s => {
             const chat = s.chats[chatId];
             if (!message || !chat) return { streaming: null };
             const exists = chat.messages.some(m => m.id === message.id);
             const messages = exists ? chat.messages.map(m => (m.id === message.id ? message : m)) : [...chat.messages, message];
-            return { streaming: null, chats: { ...s.chats, [chatId]: { ...chat, messages } } };
+            return { streaming: null, chats: { ...s.chats, [chatId]: { ...chat, messages, updatedAt: Math.max(chat.updatedAt, Date.now()) } } };
         });
+        broadcast(chatId, 'generation_ended', (getState().chats[chatId]?.messages.length ?? 0) - 1);
     };
     try {
         // The card's page runs its scripts' handlers first (they may inject prompts or call the model).
         const story = (getState().chats[chatId]?.mode ?? 'story') !== 'edit';
-        const prep = story ? await askPage(chatId, 'beforeGeneration', { type }) as { injections?: unknown[]; answers?: string[] } | null : null;
+        const prep = story
+            ? await Promise.race([
+                askPage(chatId, 'beforeGeneration', { type }) as Promise<{ injections?: unknown[]; answers?: string[] } | null>,
+                new Promise<null>(resolve => fetchAbort.signal.addEventListener('abort', () => resolve(null), { once: true })),
+            ])
+            : null;
+        if (localCancelled) return false;
         let jobId = '';
         await generate(chatId, { type, text, injections: prep?.injections, answers: prep?.answers }, event => {
             switch (event.type) {
                 case 'ask':
                     // A plugin asks the card's page during the generation (e.g. for its prompt handler).
-                    void askPage(chatId, event.kind, event.payload, 55_000).then(value => api.answer(jobId, event.id, value)).catch(() => {});
+                    void askPage(chatId, event.kind, event.payload, 55_000)
+                        .then(value => (jobId ? api.answer(jobId, event.id, value) : null))
+                        .catch(() => {});
                     break;
                 case 'job':
                     jobId = event.jobId;
+                    jobStarted = true;
+                    preJobCancel = null;
                     pending = { ...pending, jobId: event.jobId, messageId: event.messageId, swipeId: event.swipeId, prefix: event.prefix };
                     // Fetch the chat so the user message and placeholder appear immediately.
                     void api.get<Chat>('chat', chatId).then(chat => {
+                        earlyFetched = true;
                         if (!finished) setState(s => ({ chats: { ...s.chats, [chatId]: chat } }));
-                    });
+                    }).catch(() => {});
                     flush();
                     break;
                 case 'prompt': {
                     const { type: _t, ...snapshot } = event;
                     setState(s => ({ prompts: { ...s.prompts, [chatId]: { ...snapshot, at: Date.now() } } }));
-                    if (snapshot.warnings.length) toast(snapshot.warnings[0], 'info');
+                    const fresh = snapshot.warnings.slice(seenWarnings);
+                    seenWarnings = snapshot.warnings.length;
+                    for (const w of fresh) toast(w, 'info');
                     break;
                 }
                 case 'text':
@@ -317,7 +431,13 @@ export async function runGeneration(chatId: string, type: GenerationKind, text?:
                     flush();
                     break;
                 case 'done': {
+                    gotTerminal = true;
                     finish(event.message);
+                    if (!earlyFetched && type === 'normal' && text?.trim()) {
+                        void api.get<Chat>('chat', chatId).then(c => {
+                            if (getState().streaming?.chatId !== chatId) setState(s => ({ chats: { ...s.chats, [chatId]: c } }));
+                        }).catch(() => {});
+                    }
                     const index = getState().chats[chatId]?.messages.findIndex(m => m.id === event.message.id) ?? -1;
                     if (index >= 0) {
                         broadcast(chatId, 'message_received', index, type);
@@ -332,28 +452,38 @@ export async function runGeneration(chatId: string, type: GenerationKind, text?:
                     setState(s => {
                         const chat = s.chats[chatId];
                         if (!chat) return {};
-                        return { chats: { ...s.chats, [chatId]: { ...chat, messages: chat.messages.map(m => (m.id === message.id ? message : m)) } } };
+                        return { chats: { ...s.chats, [chatId]: { ...chat, messages: chat.messages.map(m => (m.id === message.id ? message : m)), updatedAt: Math.max(chat.updatedAt, Date.now()) } } };
                     });
                     break;
                 }
                 case 'error':
+                    gotTerminal = true;
                     toast(event.error, 'error');
                     finish(event.message);
                     break;
             }
-        });
+        }, fetchAbort.signal);
+        if (!gotTerminal && !localCancelled) {
+            toast('生成连接意外中断，正在同步最新状态', 'error');
+        }
     } catch (error) {
-        reportError(error);
+        if (!localCancelled) reportError(error);
     } finally {
+        liveStreams.delete(chatId);
         finish();
-        broadcast(chatId, 'generation_ended', (getState().chats[chatId]?.messages.length ?? 0) - 1);
         const chat = await api.get<Chat>('chat', chatId).catch(() => null);
         // A newer reply may have started while background work kept this stream open.
         if (chat && getState().streaming?.chatId !== chatId) setState(s => ({ chats: { ...s.chats, [chatId]: chat } }));
-        void refresh();
+        void refresh().catch(() => {});
         // Plugins may change their switches after a reply (a note delivered, a mode returned).
-        void reloadContext(chatId).catch(() => {});
+        void reloadContext(chatId).then(() => {
+            const ctx = getState().contexts[chatId];
+            if (getState().activeChatId === chatId && (ctx?.busy || ctx?.following || hasPendingSettle(getState().chats[chatId]))) {
+                scheduleRecoveryPoll(chatId);
+            }
+        }).catch(() => {});
     }
+    return jobStarted;
 }
 
 /** Runs a plugin's action for a chat (e.g. 跑团's「重新结算」) and stores the changed chat. */
@@ -363,7 +493,14 @@ export async function pluginAction(chatId: string, plugin: string, id: string, p
     return chat;
 }
 
-export async function stopGeneration() {
-    const jobId = getState().streaming?.jobId;
-    if (jobId) await api.abort(jobId);
+export async function stopGeneration(remoteJobId?: string) {
+    const jobId = remoteJobId ?? getState().streaming?.jobId;
+    if (jobId) {
+        await api.abort(jobId);
+        return;
+    }
+    if (preJobCancel) {
+        preJobCancel();
+        preJobCancel = null;
+    }
 }

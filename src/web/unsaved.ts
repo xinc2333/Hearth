@@ -4,7 +4,7 @@
 //   - a field that saves when it loses focus, typed into and still focused.
 // The message box keeps its draft by itself, and search boxes hold nothing to lose, so they do not count.
 
-const KEPT = '[data-composer], .search, .palette-input';
+const KEPT = '[data-composer], .search, .palette-input, .model-search';
 
 let typedInto: Element | null = null;
 

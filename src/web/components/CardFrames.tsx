@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { CardScript, Character } from '../../core/types.ts';
+import { hashString } from '../../core/util.ts';
 import { api } from '../api.ts';
 import { cardStorage, frameSnapshot, handleFrameCall, type FrameScope } from '../card-host.ts';
 import { frameDocument } from '../card-frame.ts';
@@ -50,6 +51,9 @@ function useCardPort(id: string, ref: React.RefObject<HTMLIFrameElement | null>,
     const chat = useAppState(s => s.chats[scope.chatId]);
     const context = useAppState(s => s.contexts[scope.chatId]);
     const boot = useAppState(s => s.boot);
+    const origin = useAppState(s => s.boot?.cardOrigin ?? null);
+    const scopeRef = useRef(scope);
+    scopeRef.current = scope;
     const index = scope.index < 0 && chat ? chat.messages.length - 1 : scope.index;
     const snapshot = useMemo(() => (chat ? frameSnapshot(chat, index, context, boot) : null), [chat, index, context, boot]);
     const latest = useRef(snapshot);
@@ -59,7 +63,7 @@ function useCardPort(id: string, ref: React.RefObject<HTMLIFrameElement | null>,
     useEffect(() => {
         let unregister = () => {};
         const onMessage = (e: MessageEvent) => {
-            if (e.data?.hearthFrame !== id || e.source !== ref.current?.contentWindow) return;
+            if (e.data?.hearthFrame !== id || (origin && e.origin !== origin) || e.source !== ref.current?.contentWindow) return;
             signal.current(e.data);
             if (!e.data.ready || !e.ports[0]) return;
             unregister();
@@ -70,14 +74,15 @@ function useCardPort(id: string, ref: React.RefObject<HTMLIFrameElement | null>,
                 if (frameAnswer(ev.data)) return;
                 const { seq, method, args } = ev.data ?? {};
                 if (typeof method !== 'string') return;
-                const callScope = { ...scope, index: scope.index < 0 ? (getState().chats[scope.chatId]?.messages.length ?? 0) - 1 : scope.index };
+                const cur = scopeRef.current;
+                const callScope = { ...cur, index: cur.index < 0 ? (getState().chats[cur.chatId]?.messages.length ?? 0) - 1 : cur.index };
                 try {
                     const result = await handleFrameCall(callScope, method, Array.isArray(args) ? args : []);
                     if (!seq) return;
                     // The frame reads its own write right after the call resolves.
                     const s = getState();
-                    const next = s.chats[scope.chatId];
-                    if (next) p.postMessage({ snapshot: frameSnapshot(next, callScope.index, s.contexts[scope.chatId], s.boot), self: true });
+                    const next = s.chats[cur.chatId];
+                    if (next) p.postMessage({ snapshot: frameSnapshot(next, callScope.index, s.contexts[cur.chatId], s.boot), self: true });
                     p.postMessage({ seq, result });
                 } catch (error) {
                     if (seq) p.postMessage({ seq, error: (error as Error).message || String(error) });
@@ -91,7 +96,7 @@ function useCardPort(id: string, ref: React.RefObject<HTMLIFrameElement | null>,
             window.removeEventListener('message', onMessage);
             unregister();
         };
-    }, [id, scope, page]);
+    }, [id, scope.chatId, page, origin]);
     // The chat changed (new reply, another frame wrote variables…): send the new snapshot.
     useEffect(() => {
         if (snapshot) port.current?.postMessage({ snapshot });
@@ -100,23 +105,36 @@ function useCardPort(id: string, ref: React.RefObject<HTMLIFrameElement | null>,
     return chat;
 }
 
-// Heights the card panels settled at, so a panel shown again (chat reopened, earlier messages
-// loaded) starts at its real size instead of jumping there.
+// Heights the card panels settled at (keyed by content hash, bounded LRU to avoid retaining raw HTML).
+const MAX_HEIGHTS = 200;
 const frameHeights = new Map<string, number>();
+const heightKey = (html: string) => `${html.length}:${hashString(html)}`;
+function rememberHeight(key: string, h: number) {
+    frameHeights.delete(key);
+    frameHeights.set(key, h);
+    if (frameHeights.size > MAX_HEIGHTS) {
+        const oldest = frameHeights.keys().next().value;
+        if (oldest !== undefined) frameHeights.delete(oldest);
+    }
+}
 
 /** A card's HTML interface in a message, sized to its content. */
 export function SandboxFrame({ html, scope }: { html: string; scope: FrameScope }) {
     const id = useMemo(() => Math.random().toString(36).slice(2), []);
     const ref = useRef<HTMLIFrameElement>(null);
-    const [height, setHeight] = useState(() => frameHeights.get(html) ?? 120);
+    const key = useMemo(() => heightKey(html), [html]);
+    const [height, setHeight] = useState(() => frameHeights.get(key) ?? 120);
+    useEffect(() => { setHeight(frameHeights.get(key) ?? 120); }, [key]);
+    const origin = useAppState(s => s.boot?.cardOrigin ?? null);
     const chat = useCardPort(id, ref, scope, false, data => {
         if (typeof data.h !== 'number') return;
         const h = Math.min(Math.max(data.h, 24), 2400);
-        frameHeights.set(html, h);
+        rememberHeight(key, h);
         setHeight(h);
     });
     const characterId = chat?.characterId ?? '';
-    const doc = useMemo(() => frameDocument(html, { id, storage: cardStorage(characterId), snapshot: initialSnapshot(scope) }, cardOrigin()), [html, id, characterId]);
+    const doc = useMemo(() => frameDocument(html, { id, storage: cardStorage(characterId), snapshot: initialSnapshot(scope) }, origin ?? window.location.origin), [html, id, characterId, origin]);
+    if (!origin) return <div className="muted small">角色卡界面服务未启动，无法显示此面板。</div>;
     // aria-label names the frame for screen readers without the tooltip `title` shows over the panel.
     return <CardIframe id={id} doc={doc} frameRef={ref} className="card-frame" scrolling="no" style={{ height }} />;
 }
@@ -168,15 +186,15 @@ const opened = new Set<string>();
 export function CardPage() {
     const chatId = useAppState(s => s.activeChatId);
     const characterId = useAppState(s => (s.activeChatId ? s.chats[s.activeChatId]?.characterId : undefined));
+    const charUpdatedAt = useAppState(s => (characterId ? s.boot?.resources.character.find(c => c.id === characterId)?.updatedAt : undefined));
     const on = useAppState(tavernHelperOn);
     const [character, setCharacter] = useState<Character | null>(null);
     useEffect(() => {
-        setCharacter(null);
-        if (!characterId || !on) return;
+        if (!characterId || !on) { setCharacter(null); return; }
         let live = true;
         void api.get<Character>('character', characterId).then(c => { if (live) setCharacter(c); }).catch(() => {});
         return () => { live = false; };
-    }, [characterId, on]);
+    }, [characterId, charUpdatedAt, on]);
     const scripts = useMemo(() => (character ? pageScripts(character) : []), [character]);
     const active = Boolean(chatId && character && character.id === characterId && scripts.length);
     useEffect(() => {

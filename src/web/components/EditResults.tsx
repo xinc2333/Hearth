@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react';
 
 import type { CardEditResult, CardEdits, Chat, ChatMessage } from '../../core/types.ts';
-import { api } from '../api.ts';
+import { api, ApiError } from '../api.ts';
 import { Icon } from '../icons.tsx';
-import { changeChat, refresh, reportError, toast } from '../state.ts';
+import { changeChat, refresh, reloadContext, reportError, toast } from '../state.ts';
 import { Button, Modal } from './common.tsx';
 
 /** Line diff (longest common subsequence); fine for card texts of a few hundred lines. */
@@ -17,6 +17,12 @@ function diffLines(before: string, after: string): { type: 'same' | 'del' | 'add
     while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
     const x = a.slice(start, a.length - end);
     const y = b.slice(start, b.length - end);
+    const head = a.slice(0, start).map(text => ({ type: 'same' as const, text }));
+    const tail = a.slice(a.length - end).map(text => ({ type: 'same' as const, text }));
+    // Guard against O(N*M) memory blow-up on very large changed blocks.
+    if (x.length * y.length > 4_000_000) {
+        return [...head, ...x.map(text => ({ type: 'del' as const, text })), ...y.map(text => ({ type: 'add' as const, text })), ...tail];
+    }
     const table = Array.from({ length: x.length + 1 }, () => new Array<number>(y.length + 1).fill(0));
     for (let i = x.length - 1; i >= 0; i--) {
         for (let j = y.length - 1; j >= 0; j--) table[i][j] = x[i] === y[j] ? table[i + 1][j + 1] + 1 : Math.max(table[i + 1][j], table[i][j + 1]);
@@ -30,22 +36,24 @@ function diffLines(before: string, after: string): { type: 'same' | 'del' | 'add
         else if (i < x.length && (j >= y.length || table[i + 1][j] >= table[i][j + 1])) { middle.push({ type: 'del', text: x[i] }); i++; }
         else { middle.push({ type: 'add', text: y[j] }); j++; }
     }
-    return [...a.slice(0, start).map(text => ({ type: 'same' as const, text })), ...middle, ...a.slice(a.length - end).map(text => ({ type: 'same' as const, text }))];
+    return [...head, ...middle, ...tail];
 }
 
 function DiffView({ result, onClose }: { result: CardEditResult; onClose: () => void }) {
     const lines = useMemo(() => diffLines(result.before ?? '', result.after ?? ''), [result]);
     // Long unchanged stretches fold to a few lines of context.
-    const shown = lines.filter((l, i) => l.type !== 'same' || lines.slice(Math.max(0, i - 3), i + 4).some(n => n.type !== 'same'));
+    const shown = lines
+        .map((line, idx) => ({ line, idx }))
+        .filter(({ line, idx }) => line.type !== 'same' || lines.slice(Math.max(0, idx - 3), idx + 4).some(n => n.type !== 'same'));
     const hidden = lines.length - shown.length;
     return (
         <Modal title={`${result.action} · ${result.label}`} size="wide" onClose={onClose}>
             {hidden > 0 && <p className="muted small">只显示改动附近的内容，另有 {hidden} 行没有变化。</p>}
             <pre className="diff">
-                {shown.map((l, i) => {
-                    const gap = i > 0 && lines.indexOf(l) - lines.indexOf(shown[i - 1]) > 1;
+                {shown.map(({ line: l, idx }, i) => {
+                    const gap = i > 0 && idx - shown[i - 1].idx > 1;
                     return (
-                        <span key={i}>
+                        <span key={idx}>
                             {gap && <span className="diff-gap">⋯</span>}
                             <span className={`diff-line ${l.type}`}>{l.type === 'add' ? '+ ' : l.type === 'del' ? '- ' : '  '}{l.text || ' '}</span>
                         </span>
@@ -65,9 +73,17 @@ export function EditResults({ chat, message, edits }: { chat: Chat; message: Cha
     const undo = async () => {
         setBusy(true);
         try {
-            for (const id of [...edits.changes].reverse()) await api.revert(id);
+            for (const id of [...edits.changes].reverse()) {
+                try {
+                    await api.revert(id);
+                } catch (error) {
+                    // Skip changes that were already reverted manually in the History panel.
+                    if (!(error instanceof ApiError && error.status === 409)) throw error;
+                }
+            }
             await changeChat(chat.id, [{ op: 'set', path: ['messages', `@${message.id}`, 'swipes', `@${swipe.id}`, 'edits', 'reverted'], value: true }], '撤销 AI 编辑');
             await refresh();
+            await reloadContext(chat.id).catch(() => {});
             toast('已撤销这次的修改', 'success');
         } catch (error) {
             reportError(error);

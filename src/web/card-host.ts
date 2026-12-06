@@ -17,21 +17,34 @@ import { getState, refresh, runGeneration, setState, toast } from './state.ts';
 const REASON = '角色卡界面';
 
 /** Card UIs talk to the app through slash commands (TavernHelper triggerSlash): /setinput, /send, /trigger. */
-export function runCardCommand(command: string) {
-    const chatId = getState().activeChatId;
+export function runCardCommand(command: string, targetChatId?: string) {
+    const chatId = targetChatId ?? getState().activeChatId;
     if (!chatId) return;
+    let pendingInput: string | null = null;
     for (const part of command.split(/\|(?=\s*\/)/)) {
         const m = part.trim().match(/^\/(\w+)\s*([\s\S]*)$/);
         if (!m) continue;
         const [, name, arg] = m;
-        if (name === 'setinput') setInput(arg);
-        else if (name === 'send') void runGeneration(chatId, 'normal', arg);
-        else if (name === 'trigger') void runGeneration(chatId, 'normal');
+        if (name === 'setinput') {
+            pendingInput = arg;
+            setInput(arg, chatId);
+        } else if (name === 'send') {
+            if (getState().streaming) { toast('正在生成中，请稍候'); continue; }
+            pendingInput = null;
+            setInput('', chatId);
+            void runGeneration(chatId, 'normal', arg);
+        } else if (name === 'trigger') {
+            if (getState().streaming) { toast('正在生成中，请稍候'); continue; }
+            const text = pendingInput ?? undefined;
+            if (pendingInput !== null) setInput('', chatId);
+            pendingInput = null;
+            void runGeneration(chatId, 'normal', text);
+        }
     }
 }
 
-function setInput(text: string) {
-    window.dispatchEvent(new CustomEvent('hearth:setinput', { detail: text }));
+function setInput(text: string, chatId?: string) {
+    window.dispatchEvent(new CustomEvent('hearth:setinput', { detail: { chatId, text } }));
 }
 
 // --- snapshot ---------------------------------------------------------------------------------
@@ -221,7 +234,8 @@ export async function handleFrameCall(scope: FrameScope, method: string, args: u
         }
         case 'deleteChatMessages': {
             const [ids] = args as [number[]];
-            await writeChat(chat.id, ids.map(i => chat.messages[i]).filter(Boolean).map(m => ({ op: 'unset', path: ['messages', `@${m.id}`] })));
+            const unique = [...new Set((ids ?? []).map(Number))];
+            await writeChat(chat.id, unique.map(i => chat.messages[i]).filter(Boolean).map(m => ({ op: 'unset', path: ['messages', `@${m.id}`] })));
             return null;
         }
         case 'getWorldbook':
@@ -259,11 +273,14 @@ export async function handleFrameCall(scope: FrameScope, method: string, args: u
         case 'generate': {
             // A card's own request to the model (generate / generateRaw); it goes through the user's connection.
             const [raw, config] = args as [boolean, Record<string, unknown>];
-            const { text } = await api.cardGenerate(chat.id, raw === true, config && typeof config === 'object' ? config : {});
-            void api.lastPrompt(chat.id).then(prompt => {
-                if (prompt) setState(s => ({ prompts: { ...s.prompts, [chat.id]: prompt } }));
-            }).catch(() => {});
-            return text;
+            try {
+                const { text } = await api.cardGenerate(chat.id, raw === true, config && typeof config === 'object' ? config : {});
+                return text;
+            } finally {
+                void api.lastPrompt(chat.id).then(prompt => {
+                    if (prompt) setState(s => ({ prompts: { ...s.prompts, [chat.id]: prompt } }));
+                }).catch(() => {});
+            }
         }
         case 'mvuParse': {
             const [text, old] = args as [string, Record<string, unknown>];
@@ -271,7 +288,7 @@ export async function handleFrameCall(scope: FrameScope, method: string, args: u
             return { ...old, stat_data: result.stat_data, delta_data: result.delta_data };
         }
         case 'slash':
-            runCardCommand(String(args[0]));
+            runCardCommand(String(args[0]), chat.id);
             return '';
         case 'toast': {
             const [type, text, title] = args as [string, string, string];
@@ -280,11 +297,15 @@ export async function handleFrameCall(scope: FrameScope, method: string, args: u
             return null;
         }
         case 'input':
-            setInput(String(args[0] ?? ''));
+            setInput(String(args[0] ?? ''), chat.id);
             return null;
         case 'send': {
+            if (getState().streaming) {
+                toast('正在生成中，请稍候');
+                return null;
+            }
             const text = String(args[0] ?? '');
-            setInput('');
+            setInput('', chat.id);
             void runGeneration(chat.id, 'normal', text);
             return null;
         }

@@ -8,10 +8,10 @@ import { normalizeModelOutput } from '../../core/output.ts';
 import type { FrameScope } from '../card-host.ts';
 import { countChars, displayText, renderSegments } from '../render.ts';
 import {
-    branchChat, changeChat, getState, openChat, setControl, reportError, runGeneration, setState, stopGeneration, toast, toggleInspector, toggleSidebar,
+    branchChat, changeChat, getState, openChat, refresh, setControl, reportError, runGeneration, setState, stopGeneration, toast, toggleInspector, toggleSidebar,
     useAppState, useReading, type Streaming,
 } from '../state.ts';
-import { AutoTextarea, Avatar, Button, clockTime, Empty, IconButton, isModalOpen, Segmented } from './common.tsx';
+import { AutoTextarea, Avatar, Button, clockTime, Empty, IconButton, isImeEvent, isModalOpen, Segmented } from './common.tsx';
 import { SandboxFrame } from './CardFrames.tsx';
 import { EditResults } from './EditResults.tsx';
 import { CheckBar, hideSettlement, SettleNote, type TabletopProgress } from './Tabletop.tsx';
@@ -63,13 +63,16 @@ async function switchSwipe(chat: Chat, message: ChatMessage, next: number) {
         void runGeneration(chat.id, 'swipe');
         return;
     }
-    await changeChat(chat.id, [{ op: 'set', path: ['messages', `@${message.id}`, 'activeSwipe'], value: next }]).catch(reportError);
+    await changeChat(chat.id, [{ op: 'set', path: ['messages', `@${message.id}`, 'activeSwipe'], value: next }], '切换回复版本')
+        .then(() => { void refresh().catch(() => {}); })
+        .catch(reportError);
 }
 
-const MessageView = memo(function MessageView({ chat, message, index, isLast, context, live, busy, avatar }: {
-    chat: Chat; message: ChatMessage; index: number; isLast: boolean; context?: ChatContext; live: Streaming | null; busy: boolean; avatar?: string;
+const MessageView = memo(function MessageView({ chat, message, index, isLast, context, live, busy, avatar, tabletopOn }: {
+    chat: Chat; message: ChatMessage; index: number; isLast: boolean; context?: ChatContext; live: Streaming | null; busy: boolean; avatar?: string; tabletopOn: boolean;
 }) {
     const [editing, setEditing] = useState<string | null>(null);
+    const [saving, setSaving] = useState(false);
     const swipe = message.swipes[message.activeSwipe] ?? message.swipes[0];
     const raw = live ? live.prefix + live.text : swipe?.content ?? '';
     const reasoning = live ? live.reasoning : swipe?.reasoning;
@@ -78,30 +81,38 @@ const MessageView = memo(function MessageView({ chat, message, index, isLast, co
     const isUser = message.role === 'user';
     // 编辑 replies show their prose; the edit block becomes the results card below.
     const isEdit = message.mode === 'edit';
-    const text = useMemo(() => displayText(isUser ? raw : isEdit ? extractCardEdit(raw).prose : hideSettlement(normalizeModelOutput(raw)), {
+    const text = useMemo(() => displayText(isUser ? raw : isEdit ? extractCardEdit(raw).prose : hideSettlement(normalizeModelOutput(raw), tabletopOn || Boolean(live)), {
         regex: isEdit ? [] : regex, user: context?.userName ?? '', char: context?.charName ?? '',
         placement: isUser ? 'user_input' : 'ai_output', depth,
-    }), [raw, regex, context?.userName, context?.charName, isUser, isEdit, depth]);
+    }), [raw, regex, context?.userName, context?.charName, isUser, isEdit, depth, tabletopOn, live]);
     const writingEdits = isEdit && live && raw.includes('<card_edit>') ? parseCardEdits(extractCardEdit(raw).block ?? '').length : -1;
     const chars = useMemo(() => (live ? 0 : countChars(text)), [text, live]);
     const scope = useMemo<FrameScope>(() => ({ chatId: chat.id, index }), [chat.id, index]);
 
     const saveEdit = async () => {
-        if (editing === null) return;
+        if (editing === null || saving || !swipe) return;
+        setSaving(true);
         try {
             if (editing !== swipe.content) {
                 await changeChat(chat.id, [{ op: 'set', path: ['messages', `@${message.id}`, 'swipes', `@${swipe.id}`, 'content'], value: editing }], '编辑消息');
+                void refresh().catch(() => {});
             }
             setEditing(null);
         } catch (error) {
             reportError(error);
+        } finally {
+            setSaving(false);
         }
     };
     const remove = async () => {
         try {
             const { resource, change } = await api.change<Chat>('chat', chat.id, [{ op: 'unset', path: ['messages', `@${message.id}`] }], '删除消息');
             setState(s => ({ chats: { ...s.chats, [chat.id]: resource } }));
-            toast('已删除这条消息', 'info', { label: '撤销', run: () => void api.revert(change.id).then(() => openChat(chat.id)).catch(reportError) });
+            void refresh().catch(() => {});
+            toast('已删除这条消息', 'info', {
+                label: '撤销',
+                run: () => void api.revert(change.id).then(async () => { await openChat(chat.id); void refresh().catch(() => {}); }).catch(reportError),
+            });
         } catch (error) {
             reportError(error);
         }
@@ -128,14 +139,15 @@ const MessageView = memo(function MessageView({ chat, message, index, isLast, co
                     <div className="msg-edit" data-unsaved={editing !== (swipe?.content ?? '') ? '' : undefined}>
                         <AutoTextarea value={editing} onChange={e => setEditing(e.target.value)} minRows={3} maxHeight={Math.round(window.innerHeight * 0.6)} autoFocus spellCheck={false}
                             onKeyDown={e => {
-                                if (e.key === 'Escape') { e.stopPropagation(); setEditing(null); }
-                                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) void saveEdit();
+                                if (isImeEvent(e)) return;
+                                if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setEditing(null); }
+                                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void saveEdit(); }
                             }} />
                         <div className="msg-edit-bar">
                             <span className="muted small">Ctrl+Enter 保存 · Esc 取消</span>
                             <span className="grow" />
-                            <Button variant="ghost" onClick={() => setEditing(null)}>取消</Button>
-                            <Button variant="primary" onClick={() => void saveEdit()}>保存</Button>
+                            <Button variant="ghost" disabled={saving} onClick={() => setEditing(null)}>取消</Button>
+                            <Button variant="primary" disabled={saving} onClick={() => void saveEdit()}>{saving ? '保存中…' : '保存'}</Button>
                         </div>
                     </div>
                 ) : live && !raw ? (
@@ -161,7 +173,12 @@ const MessageView = memo(function MessageView({ chat, message, index, isLast, co
                                 disabled={busy || (lastSwipe && !isLast)} onClick={() => void switchSwipe(chat, message, message.activeSwipe + 1)} />
                         </span>
                     )}
-                    <IconButton icon="copy" label="复制" size={14} onClick={() => { void navigator.clipboard.writeText(swipe.content); toast('已复制'); }} />
+                    <IconButton icon="copy" label="复制" size={14} onClick={() => {
+                        void navigator.clipboard.writeText(swipe?.content ?? '').then(
+                            () => toast('已复制'),
+                            () => toast('复制失败，请手动复制', 'error'),
+                        );
+                    }} />
                     <IconButton icon="edit" label="编辑" size={14} disabled={busy} onClick={() => setEditing(swipe.content)} />
                     {!isUser && <IconButton icon="branch" label="从这里创建分支（新对话，原对话不变）" size={14} disabled={busy} onClick={() => void branchChat(chat.id, message.id, swipe.id).catch(reportError)} />}
                     {!isUser && isLast && <IconButton icon="refresh" label="重新生成" size={14} disabled={busy} onClick={() => void runGeneration(chat.id, 'regenerate')} />}
@@ -183,25 +200,44 @@ function Composer({ chatId }: { chatId: string }) {
         try { localStorage.setItem(`hearth.draft.${chatId}`, text); } catch { /* ignore */ }
     }, [chatId, text]);
     useEffect(() => {
-        const onSet = (e: Event) => setText(String((e as CustomEvent).detail ?? ''));
+        const onSet = (e: Event) => {
+            const detail = (e as CustomEvent).detail;
+            if (detail && typeof detail === 'object') {
+                const payload = detail as { chatId?: string; text?: unknown };
+                if (payload.chatId && payload.chatId !== chatId) return;
+                setText(String(payload.text ?? ''));
+            } else {
+                setText(String(detail ?? ''));
+            }
+        };
         window.addEventListener('hearth:setinput', onSet);
         return () => window.removeEventListener('hearth:setinput', onSet);
-    }, []);
+    }, [chatId]);
     const busy = streaming?.chatId === chatId;
+    const otherBusy = Boolean(streaming && streaming.chatId !== chatId);
+    const remoteBusy = useAppState(s => (s.streaming?.chatId === chatId ? null : s.contexts[chatId]?.busy ?? null));
     const written = busy ? streaming.text.length : 0;
     const mode = useAppState(s => s.chats[chatId]?.mode ?? 'story');
     const controls = useAppState(s => s.contexts[chatId]?.controls) ?? [];
     const [noteOpen, setNoteOpen] = useState(false);
     const editing = mode === 'edit';
-    const setMode = (next: 'story' | 'edit') => void changeChat(chatId, [{ op: 'set', path: ['mode'], value: next }]).catch(reportError);
+    const setMode = (next: 'story' | 'edit') => changeChat(chatId, [{ op: 'set', path: ['mode'], value: next }], '切换对话模式');
     // 剧场 / 聊天 when the preset supports 聊天; otherwise just 剧场.
     const modeControl = controls.find(c => c.type === 'mode');
     const modeOptions: [string, string][] = [...(modeControl?.options?.map(([v, l]) => [`p:${v}`, l] as [string, string]) ?? [['story', '剧场']]), ['edit', '编辑']];
     const modeValue = editing ? 'edit' : modeControl ? `p:${String(modeControl.value)}` : 'story';
-    const chooseMode = (value: string) => {
-        if (value === 'edit') return setMode('edit');
-        if (editing) setMode('story');
-        if (modeControl && value !== modeValue) void setControl(chatId, modeControl.id, value.slice(2)).catch(reportError);
+    const chooseMode = async (value: string) => {
+        try {
+            if (value === 'edit') {
+                setNoteOpen(false);
+                await setMode('edit');
+                return;
+            }
+            if (editing) await setMode('story');
+            if (modeControl && value !== modeValue) await setControl(chatId, modeControl.id, value.slice(2));
+        } catch (error) {
+            reportError(error);
+        }
     };
     const modeHint = modeControl && !editing && modeControl.value !== modeControl.options?.[0]?.[0] ? modeControl.hint : undefined;
     const note = controls.find(c => c.type === 'note');
@@ -209,51 +245,61 @@ function Composer({ chatId }: { chatId: string }) {
     const judging = (streaming?.progress?.tabletop as { phase?: string } | undefined)?.phase === 'ruling';
     const waiting = (streaming?.progress?.hearth as { phase?: string } | undefined)?.phase === 'waiting' && !streaming?.messageId;
     const send = () => {
-        if (busy || (editing && !text.trim())) return;
+        if (busy || remoteBusy || (editing && !text.trim())) return;
+        if (otherBusy && streaming) {
+            const targetId = streaming.chatId;
+            toast('另一个对话正在生成中', 'info', { label: '前往查看', run: () => void openChat(targetId).catch(reportError) });
+            return;
+        }
         const value = text;
         setText('');
-        void runGeneration(chatId, 'normal', value);
+        void runGeneration(chatId, 'normal', value).then(started => {
+            if (!started) setText(cur => cur || value);
+        });
     };
+    const stopActive = () => void stopGeneration(busy ? undefined : remoteBusy ?? undefined).catch(reportError);
     return (
         <div className="composer">
-            {noteOpen && note && <NotePopover control={note} onClose={() => setNoteOpen(false)} onSave={value => void setControl(chatId, note.id, value).then(() => setNoteOpen(false)).catch(reportError)} />}
+            {!editing && noteOpen && note && <NotePopover control={note} onClose={() => setNoteOpen(false)} onSave={value => void setControl(chatId, note.id, value).then(() => setNoteOpen(false)).catch(reportError)} />}
             <AutoTextarea
                 value={text}
                 minRows={1}
                 maxHeight={Math.round(window.innerHeight * 0.4)}
-                placeholder={editing ? '告诉 AI 想怎么改角色卡或世界书，例如：把简珣祎的年龄改成二十八岁' : '写下你的行动或对话…'}
+                placeholder={editing ? '告诉 AI 想怎么改角色卡或世界书，例如：把角色的年龄改成二十八岁' : '写下你的行动或对话…'}
                 data-composer=""
                 autoFocus
                 onChange={e => setText(e.target.value)}
                 onKeyDown={e => {
-                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    if (e.key === 'Enter' && !e.shiftKey && !isImeEvent(e)) {
                         e.preventDefault();
                         send();
                     }
                 }}
             />
             <div className="composer-bar">
-                <Segmented label="对话模式" value={modeValue} options={modeOptions} onChange={chooseMode} />
+                <Segmented label="对话模式" value={modeValue} options={modeOptions} onChange={v => void chooseMode(v)} />
                 {!editing && controls.filter(c => c.type === 'toggle').map(c => (
                     <button key={c.id} type="button" className={`chip-btn${c.value ? ' on' : ''}`} title={c.hint} aria-pressed={Boolean(c.value)}
                         onClick={() => void setControl(chatId, c.id, !c.value).catch(reportError)}>{c.label}</button>
                 ))}
                 {editing && editTasks.map(task => (
-                    <button key={task.id} type="button" className="chip-btn" title={task.hint} disabled={busy}
+                    <button key={task.id} type="button" className="chip-btn" title={task.hint} disabled={busy || otherBusy || Boolean(remoteBusy)}
                         onClick={() => void runGeneration(chatId, 'normal', task.request)}>{task.label}</button>
                 ))}
                 {!editing && note && (
-                    <button type="button" className={`chip-btn${note.value ? ' on' : ''}`} title={note.value ? String(note.value) : note.hint} onClick={() => setNoteOpen(!noteOpen)}>
+                    <button type="button" data-note-toggle="" className={`chip-btn${note.value ? ' on' : ''}`} title={note.value ? String(note.value) : note.hint} onClick={() => setNoteOpen(!noteOpen)}>
                         {note.label}{note.value ? ' ·' : ''}
                     </button>
                 )}
                 <span className="composer-hint grow">
                     {busy
-                        ? <><span className="pulse" />{streaming.finalizing ? '正在整理回复…' : written ? `正在生成 · ${written.toLocaleString()} 字` : judging ? '正在裁定，掷骰中…' : waiting ? '正在等上一轮结算完…' : '正在等待回复…'}<kbd>Esc</kbd>停止</>
-                        : text ? <><kbd>Enter</kbd>发送<kbd>Shift</kbd>+<kbd>Enter</kbd>换行</> : editing ? <>改动会直接保存，可以撤销</> : modeHint ? <>{modeHint}</> : <>留空发送，让角色继续说</>}
+                        ? <><span className="pulse" />{streaming.finalizing ? '正在整理回复…' : written ? `正在生成 · ${written.toLocaleString()} 字` : streaming.reasoning ? '正在思考…' : judging ? '正在裁定，掷骰中…' : waiting ? '正在等上一轮结算完…' : '正在等待回复…'}<kbd>Esc</kbd>停止</>
+                        : remoteBusy
+                            ? <><span className="pulse" />后台正在生成回复…</>
+                            : text ? <><kbd>Enter</kbd>发送<kbd>Shift</kbd>+<kbd>Enter</kbd>换行</> : editing ? <>改动会直接保存，可以撤销</> : modeHint ? <>{modeHint}</> : <>留空发送，让角色继续说</>}
                 </span>
-                {busy
-                    ? <button className="send-btn stop" onClick={() => void stopGeneration()} title="停止（Esc）" aria-label="停止"><Icon name="stop" size={15} /></button>
+                {busy || remoteBusy
+                    ? <button className="send-btn stop" onClick={stopActive} title={busy ? '停止（Esc）' : '停止后台生成'} aria-label="停止"><Icon name="stop" size={15} /></button>
                     : <button className="send-btn" onClick={send} title="发送（Enter）" aria-label="发送"><Icon name="send" size={16} /></button>}
             </div>
         </div>
@@ -261,15 +307,35 @@ function Composer({ chatId }: { chatId: string }) {
 }
 
 function NotePopover({ control, onClose, onSave }: { control: { label: string; value: unknown; hint?: string }; onClose: () => void; onSave: (value: string) => void }) {
-    const [value, setValue] = useState(String(control.value ?? ''));
+    const serverValue = String(control.value ?? '');
+    const [value, setValue] = useState(serverValue);
+    const prevServer = useRef(serverValue);
+    const ref = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+        // Clear the box when the server cleared a delivered note (unless the user already typed something new).
+        if (prevServer.current && !serverValue && value === prevServer.current) setValue('');
+        prevServer.current = serverValue;
+    }, [serverValue, value]);
+    useEffect(() => {
+        const onDown = (e: MouseEvent) => {
+            const target = e.target as HTMLElement;
+            if (!ref.current?.contains(target) && !target.closest('[data-note-toggle]')) onClose();
+        };
+        window.addEventListener('mousedown', onDown);
+        return () => window.removeEventListener('mousedown', onDown);
+    }, [onClose]);
     return (
-        <div className="popover note-popover" role="dialog" aria-label={control.label} data-unsaved={value !== String(control.value ?? '') ? '' : undefined}>
+        <div className="popover note-popover" ref={ref} role="dialog" aria-label={control.label} data-unsaved={value !== serverValue ? '' : undefined}>
             <div className="popover-title">{control.label}</div>
             <AutoTextarea minRows={3} maxHeight={240} value={value} autoFocus placeholder="写给 AI 的场外指示，例如：这一轮多写环境描写" onChange={e => setValue(e.target.value)}
-                onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) onSave(value); }} />
+                onKeyDown={e => {
+                    if (isImeEvent(e)) return;
+                    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); }
+                    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); onSave(value); }
+                }} />
             {control.hint && <p className="muted small">{control.hint}</p>}
             <div className="row-end">
-                {String(control.value ?? '') && <Button variant="ghost" onClick={() => onSave('')}>清空</Button>}
+                {serverValue && <Button variant="ghost" onClick={() => onSave('')}>清空</Button>}
                 <span className="grow" />
                 <Button variant="ghost" onClick={onClose}>取消</Button>
                 <Button variant="primary" onClick={() => onSave(value)}>保存</Button>
@@ -285,12 +351,15 @@ function ReadingPopover({ onClose }: { onClose: () => void }) {
             const target = e.target as HTMLElement;
             if (!ref.current?.contains(target) && !target.closest('[data-reading-toggle]')) onClose();
         };
-        const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+        const onKey = (e: KeyboardEvent) => {
+            if (isImeEvent(e)) return;
+            if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); }
+        };
         window.addEventListener('mousedown', onDown);
-        window.addEventListener('keydown', onKey);
+        window.addEventListener('keydown', onKey, true);
         return () => {
             window.removeEventListener('mousedown', onDown);
-            window.removeEventListener('keydown', onKey);
+            window.removeEventListener('keydown', onKey, true);
         };
     }, [onClose]);
     return (
@@ -446,14 +515,16 @@ export function ChatView() {
 
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
+            if (isImeEvent(e)) return;
             const state = getState();
             if (isModalOpen() || state.paletteOpen || !state.activeChatId) return;
             const current = state.chats[state.activeChatId];
             if (e.key === 'Escape' && state.streaming?.chatId === state.activeChatId && !e.defaultPrevented) {
-                void stopGeneration();
+                e.preventDefault();
+                void stopGeneration().catch(reportError);
                 return;
             }
-            if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || state.streaming || !current) return;
+            if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || state.streaming || state.contexts[state.activeChatId]?.busy || !current) return;
             // Like SillyTavern: arrows switch versions unless you are typing something.
             const target = e.target as HTMLElement;
             const field = target.closest?.('input, textarea, select, [contenteditable]') as HTMLTextAreaElement | null;
@@ -468,8 +539,10 @@ export function ChatView() {
     }, []);
 
     const closeReading = useCallback(() => setReadingOpen(false), []);
+    const tabletopOn = boot?.plugins.some(p => p.id === 'tabletop' && p.enabled && !p.error) ?? false;
 
-    if (!activeChatId || !chat) return <Welcome />;
+    if (!activeChatId) return <Welcome />;
+    if (!chat) return <main className="chat-view"><div className="boot">正在载入对话…</div></main>;
 
     const start = Math.max(0, chat.messages.length - limit);
 
@@ -508,6 +581,8 @@ export function ChatView() {
                     {start > 0 && (
                         <button className="load-earlier" onClick={() => {
                             heightBefore.current = scroller.current?.scrollHeight ?? null;
+                            anchor.current = null;
+                            pinned.current = false;
                             stick.current = false;
                             setLimit(limit + PAGE);
                         }}>显示更早的 {Math.min(PAGE, start)} 条（还有 {start} 条）</button>
@@ -517,9 +592,9 @@ export function ChatView() {
                         const index = start + i;
                         const swipe = m.swipes[m.activeSwipe] ?? m.swipes[0];
                         return (
-                            <MessageView key={m.id} chat={chat} message={m} index={index} isLast={index === chat.messages.length - 1} context={context}
-                                live={live && live.messageId === m.id && live.swipeId === swipe?.id ? live : null} busy={Boolean(streaming)}
-                                avatar={character?.avatar} />
+                            <MessageView key={`${chat.id}:${m.id}`} chat={chat} message={m} index={index} isLast={index === chat.messages.length - 1} context={context}
+                                live={live && live.messageId === m.id && live.swipeId === swipe?.id ? live : null} busy={Boolean(streaming || context?.busy)}
+                                avatar={character?.avatar} tabletopOn={tabletopOn} />
                         );
                     })}
                 </div>
@@ -536,6 +611,7 @@ export function ChatView() {
                         holding.current = false;
                         // A reply still being written keeps moving, so go straight to it and stay there.
                         if (live) stick.current = true;
+                        layout();
                         el.scrollTo({ top: el.scrollHeight, behavior: live ? 'auto' : 'smooth' });
                     }}>
                         {live && <span className="pulse" />}

@@ -84,9 +84,17 @@ async function request<T>(method: string, url: string, body?: unknown, raw?: Bod
         body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined),
     });
     const text = await res.text();
-    const data = text ? JSON.parse(text) : null;
+    let data: any = null;
+    if (text) {
+        try {
+            data = JSON.parse(text);
+        } catch {
+            if (!res.ok) throw new ApiError(res.statusText || `请求失败（${res.status}）`, res.status);
+            throw new ApiError('服务返回的不是有效的 JSON', res.status);
+        }
+    }
     if (!res.ok) {
-        throw new ApiError(data?.error ?? res.statusText, res.status);
+        throw new ApiError(data?.error ?? (res.statusText || `请求失败（${res.status}）`), res.status);
     }
     return data as T;
 }
@@ -141,6 +149,7 @@ export interface ChatContext {
     /** Buttons plugins add to 编辑 mode (e.g. 数据化适配). */
     editTasks?: { id: string; label: string; hint: string; request: string }[];
     busy: string | null;
+    following?: boolean;
 }
 
 export interface ChatControl {
@@ -190,30 +199,46 @@ export type GenerateEvent =
 
 /** Starts a generation and calls `onEvent` for each server-sent event. */
 /** `injections` and `answers`: what the chat's card page adds to this generation (card-page.ts). */
-export async function generate(chatId: string, body: { type: string; text?: string; injections?: unknown[]; answers?: string[] }, onEvent: (e: GenerateEvent) => void): Promise<void> {
+export async function generate(
+    chatId: string,
+    body: { type: string; text?: string; injections?: unknown[]; answers?: string[] },
+    onEvent: (e: GenerateEvent) => void,
+    signal?: AbortSignal,
+): Promise<void> {
     const res = await fetch(`/api/chats/${chatId}/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal,
     });
     if (!res.ok || !res.body) {
         const data = await res.json().catch(() => ({}));
-        throw new ApiError(data.error ?? res.statusText, res.status);
+        throw new ApiError(data.error ?? (res.statusText || `请求失败（${res.status}）`), res.status);
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-    while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let idx: number;
-        while ((idx = buffer.indexOf('\n\n')) >= 0) {
-            const chunk = buffer.slice(0, idx);
-            buffer = buffer.slice(idx + 2);
-            for (const line of chunk.split('\n')) {
-                if (line.startsWith('data: ')) onEvent(JSON.parse(line.slice(6)));
+    const emitChunk = (chunk: string) => {
+        for (const line of chunk.split('\n')) {
+            if (!line.startsWith('data: ')) continue;
+            try { onEvent(JSON.parse(line.slice(6))); } catch { /* ignore malformed frame */ }
+        }
+    };
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let idx: number;
+            while ((idx = buffer.indexOf('\n\n')) >= 0) {
+                const chunk = buffer.slice(0, idx);
+                buffer = buffer.slice(idx + 2);
+                emitChunk(chunk);
             }
         }
+        buffer += decoder.decode();
+        if (buffer.trim()) emitChunk(buffer);
+    } finally {
+        reader.releaseLock();
     }
 }

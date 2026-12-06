@@ -8,7 +8,7 @@ import { estimateTokens } from '../../core/tokens.ts';
 import type { Character, CharacterFields, Chat, LoreEntry, LoreLogic, LorePosition, Lorebook, Preset } from '../../core/types.ts';
 import { api, type PromptPartView, type PromptSnapshot } from '../api.ts';
 import { Icon } from '../icons.tsx';
-import { change, confirmAction, loadPref, openChat, refresh, reportError, savePref, setState, toast, toggleInspector, useAppState, type InspectorTab } from '../state.ts';
+import { change, confirmAction, getState, loadPref, openChat, refresh, reloadContext, reportError, savePref, setState, toast, toggleInspector, useAppState, type InspectorTab } from '../state.ts';
 import { sourceLabel } from '../labels.ts';
 import { pageEvent } from '../card-page.ts';
 import { setCardSlot } from './CardFrames.tsx';
@@ -40,17 +40,24 @@ function PromptTab({ chatId, preset }: { chatId: string; preset: Preset | null }
     const [loading, setLoading] = useState(false);
     const shown = preview ?? snapshot;
     const [view, setView] = useState<'assembled' | 'sent'>('sent');
+    const previewSeq = useRef(0);
     const runPreview = async () => {
+        const seq = ++previewSeq.current;
         setLoading(true);
         try {
-            setPreview(await api.preview(chatId));
+            const result = await api.preview(chatId);
+            if (previewSeq.current === seq) setPreview(result);
         } catch (error) {
-            reportError(error);
+            if (previewSeq.current === seq) reportError(error);
         } finally {
-            setLoading(false);
+            if (previewSeq.current === seq) setLoading(false);
         }
     };
-    useEffect(() => setPreview(null), [snapshot?.at]);
+    useEffect(() => {
+        previewSeq.current++;
+        setPreview(null);
+        setLoading(false);
+    }, [chatId, snapshot?.at]);
     return (
         <div className="tab-body">
             <div className="tab-toolbar">
@@ -156,12 +163,24 @@ const FIELD_META: { key: keyof CharacterFields; label: string; hint?: string; ro
 ];
 
 function CharacterTab({ characterId }: { characterId: string }) {
+    const updatedAt = useAppState(s => s.boot?.resources.character.find(c => c.id === characterId)?.updatedAt);
     const [character, setCharacter] = useState<Character | null>(null);
     const [draft, setDraft] = useState<Character | null>(null);
     const [saving, setSaving] = useState(false);
+    const dirtyRef = useRef(false);
+    const loadedAt = useRef<number | undefined>(undefined);
     useEffect(() => {
-        void api.get<Character>('character', characterId).then(c => { setCharacter(c); setDraft(structuredClone(c)); }).catch(reportError);
-    }, [characterId]);
+        if (character?.id === characterId && updatedAt !== undefined && loadedAt.current === updatedAt) return;
+        if (character?.id === characterId && dirtyRef.current) return;
+        let live = true;
+        void api.get<Character>('character', characterId).then(c => {
+            if (!live) return;
+            loadedAt.current = c.updatedAt;
+            setCharacter(c);
+            setDraft(structuredClone(c));
+        }).catch(reportError);
+        return () => { live = false; };
+    }, [characterId, updatedAt]);
     if (!character || !draft) return <div className="tab-body muted">加载中…</div>;
 
     const ops: Op[] = [];
@@ -175,17 +194,24 @@ function CharacterTab({ characterId }: { characterId: string }) {
     if (JSON.stringify(draft.fields.depthPrompt) !== JSON.stringify(character.fields.depthPrompt)) {
         ops.push({ op: 'set', path: ['fields', 'depthPrompt'], value: draft.fields.depthPrompt });
     }
+    dirtyRef.current = ops.length > 0;
     const setField = (key: keyof CharacterFields, value: unknown) => setDraft({ ...draft, fields: { ...draft.fields, [key]: value } });
     const total = FIELD_META.filter(f => f.key !== 'creatorNotes' && f.key !== 'firstMessage').reduce((sum, f) => sum + estimateTokens(String(draft.fields[f.key])), 0);
 
     const save = async () => {
+        if (saving || !ops.length) return;
         setSaving(true);
+        const renamed = draft.name !== character.name;
         try {
             const next = await change<Character>('character', character.id, ops, '编辑角色卡');
+            loadedAt.current = next.updatedAt;
+            dirtyRef.current = false;
             setCharacter(next);
             setDraft(structuredClone(next));
             toast('角色卡已保存，可在「修改历史」里撤销', 'success');
-            void refresh();
+            void refresh().catch(reportError);
+            const activeChatId = getState().activeChatId;
+            if (renamed && activeChatId) void reloadContext(activeChatId).catch(() => {});
         } catch (error) {
             reportError(error);
         } finally {
@@ -194,9 +220,13 @@ function CharacterTab({ characterId }: { characterId: string }) {
     };
     const remove = async () => {
         if (!await confirmAction({ title: `删除角色「${character.name}」？`, body: '它的所有对话也会一起删除，无法恢复。', confirm: '删除', danger: true })) return;
-        await api.remove('character', character.id).catch(reportError);
-        setState({ activeChatId: null, inspector: null });
-        void refresh();
+        try {
+            await api.remove('character', character.id);
+            setState({ activeChatId: null, inspector: null });
+            void refresh().catch(reportError);
+        } catch (error) {
+            reportError(error);
+        }
     };
 
     return (
@@ -265,25 +295,43 @@ const LOGICS: { value: LoreLogic; label: string }[] = [
 
 function EntryEditor({ entry, onSave, onDelete, onClose }: { entry: LoreEntry; onSave: (ops: Op[]) => Promise<void>; onDelete: () => void; onClose: () => void }) {
     const [d, setD] = useState(entry);
-    useEffect(() => setD(entry), [entry]);
+    const [keysText, setKeysText] = useState(() => entry.keys.join(', '));
+    const [secondaryText, setSecondaryText] = useState(() => entry.secondaryKeys.join(', '));
+    const [saving, setSaving] = useState(false);
+    useEffect(() => {
+        setD(entry);
+        setKeysText(entry.keys.join(', '));
+        setSecondaryText(entry.secondaryKeys.join(', '));
+    }, [entry]);
+    const splitKeys = (v: string) => v.split(/[,，]/).map(x => x.trim()).filter(Boolean);
+    const parsedKeys = splitKeys(keysText);
+    const parsedSecondary = splitKeys(secondaryText);
     const ops: Op[] = [];
     const base = ['entries', `@${entry.id}`];
     (['title', 'content', 'enabled', 'activation', 'logic', 'position', 'depth', 'order', 'probability'] as const).forEach(k => {
         if (d[k] !== entry[k]) ops.push({ op: 'set', path: [...base, k], value: d[k] });
     });
-    if (d.keys.join('\n') !== entry.keys.join('\n')) ops.push({ op: 'set', path: [...base, 'keys'], value: d.keys });
-    if (d.secondaryKeys.join('\n') !== entry.secondaryKeys.join('\n')) ops.push({ op: 'set', path: [...base, 'secondaryKeys'], value: d.secondaryKeys });
+    if (parsedKeys.join('\n') !== entry.keys.join('\n')) ops.push({ op: 'set', path: [...base, 'keys'], value: parsedKeys });
+    if (parsedSecondary.join('\n') !== entry.secondaryKeys.join('\n')) ops.push({ op: 'set', path: [...base, 'secondaryKeys'], value: parsedSecondary });
     const unlocked = (e: LoreEntry) => Boolean((e.extra?.hearth as { aiEditable?: boolean } | undefined)?.aiEditable);
     if (unlocked(d) !== unlocked(entry)) ops.push({ op: 'set', path: [...base, 'extra', 'hearth', 'aiEditable'], value: unlocked(d) });
     const locked = protectedReason(d, true);
-    const splitKeys = (v: string) => v.split(/[,，]/).map(x => x.trim()).filter(Boolean);
+    const save = async () => {
+        if (saving || !ops.length) return;
+        setSaving(true);
+        try {
+            await onSave(ops);
+        } finally {
+            setSaving(false);
+        }
+    };
     return (
         <div className="entry-editor" data-unsaved={ops.length ? '' : undefined}>
             <div className="tab-toolbar">
                 <IconButton icon="left" label="返回列表" onClick={onClose} />
                 <span className="grow" />
-                <IconButton icon="trash" label="删除条目" tone="danger" onClick={onDelete} />
-                <Button variant="primary" icon="check" disabled={!ops.length} onClick={() => void onSave(ops)}>保存</Button>
+                <IconButton icon="trash" label="删除条目" tone="danger" disabled={saving} onClick={onDelete} />
+                <Button variant="primary" icon="check" disabled={!ops.length || saving} onClick={() => void save()}>{saving ? '保存中…' : '保存'}</Button>
             </div>
             <Field label="标题"><input value={d.title} onChange={e => setD({ ...d, title: e.target.value })} /></Field>
             <div className="inline-fields">
@@ -296,14 +344,14 @@ function EntryEditor({ entry, onSave, onDelete, onClose }: { entry: LoreEntry; o
                 )}
             </div>
             <Field label="关键词" hint={<span>逗号分隔；/正则/ 也可以</span>}>
-                <input value={d.keys.join(', ')} onChange={e => setD({ ...d, keys: splitKeys(e.target.value) })} />
+                <input value={keysText} onChange={e => setKeysText(e.target.value)} />
             </Field>
             <Field label="次要关键词">
                 <div className="inline-fields">
                     <select value={d.logic} onChange={e => setD({ ...d, logic: e.target.value as LoreLogic })}>
                         {LOGICS.map(l => <option key={l.value} value={l.value}>{l.label}</option>)}
                     </select>
-                    <input className="grow" value={d.secondaryKeys.join(', ')} onChange={e => setD({ ...d, secondaryKeys: splitKeys(e.target.value) })} />
+                    <input className="grow" value={secondaryText} onChange={e => setSecondaryText(e.target.value)} />
                 </div>
             </Field>
             <div className="inline-fields">
@@ -323,22 +371,38 @@ function EntryEditor({ entry, onSave, onDelete, onClose }: { entry: LoreEntry; o
 
 function LoreTab({ characterId }: { characterId: string }) {
     const boot = useAppState(s => s.boot);
+    const charUpdatedAt = boot?.resources.character.find(c => c.id === characterId)?.updatedAt;
     const [character, setCharacter] = useState<Character | null>(null);
     const [bookId, setBookId] = useState<string | null>(null);
+    const bookUpdatedAt = boot?.resources.lorebook.find(b => b.id === bookId)?.updatedAt;
     const [book, setBook] = useState<Lorebook | null>(null);
     const [entryId, setEntryId] = useState<string | null>(null);
     const [filter, setFilter] = useState('');
+    const loadedBookKey = useRef('');
     useEffect(() => {
+        let live = true;
         void api.get<Character>('character', characterId).then(c => {
+            if (!live) return;
             setCharacter(c);
-            setBookId(id => id ?? c.lorebookIds[0] ?? null);
+            setBookId(id => (id && c.lorebookIds.includes(id) ? id : c.lorebookIds[0] ?? null));
         }).catch(reportError);
-    }, [characterId]);
+        return () => { live = false; };
+    }, [characterId, charUpdatedAt]);
     useEffect(() => {
         setEntryId(null);
-        if (bookId) void api.get<Lorebook>('lorebook', bookId).then(setBook).catch(reportError);
-        else setBook(null);
     }, [bookId]);
+    useEffect(() => {
+        if (!bookId) { loadedBookKey.current = ''; setBook(null); return; }
+        const key = `${bookId}:${bookUpdatedAt ?? ''}`;
+        if (loadedBookKey.current === key) return;
+        let live = true;
+        void api.get<Lorebook>('lorebook', bookId).then(b => {
+            if (!live) return;
+            loadedBookKey.current = `${b.id}:${b.updatedAt}`;
+            setBook(b);
+        }).catch(reportError);
+        return () => { live = false; };
+    }, [bookId, bookUpdatedAt]);
 
     const allBooks = boot?.resources.lorebook ?? [];
     const linked = character?.lorebookIds ?? [];
@@ -347,12 +411,15 @@ function LoreTab({ characterId }: { characterId: string }) {
         const next = on ? [...linked, id] : linked.filter(x => x !== id);
         const updated = await change<Character>('character', character.id, [{ op: 'set', path: ['lorebookIds'], value: next }], on ? '绑定世界书' : '解绑世界书');
         setCharacter(updated);
-        if (on) setBookId(id);
+        setBookId(on ? id : next[0] ?? null);
+        void refresh().catch(reportError);
     };
     const apply = async (ops: Op[], reason: string) => {
         if (!book) return;
         const next = await change<Lorebook>('lorebook', book.id, ops, reason);
+        loadedBookKey.current = `${next.id}:${next.updatedAt}`;
         setBook(next);
+        void refresh().catch(() => {});
     };
     const addEntry = async () => {
         if (!book) return;
@@ -362,7 +429,11 @@ function LoreTab({ characterId }: { characterId: string }) {
     };
 
     const entry = book?.entries.find(e => e.id === entryId);
-    const entries = useMemo(() => (book?.entries ?? []).filter(e => !filter || e.title.includes(filter) || e.keys.some(k => k.includes(filter)) || e.content.includes(filter)), [book, filter]);
+    const entries = useMemo(() => {
+        const q = filter.trim().toLowerCase();
+        if (!q) return book?.entries ?? [];
+        return (book?.entries ?? []).filter(e => e.title.toLowerCase().includes(q) || e.keys.some(k => k.toLowerCase().includes(q)) || e.content.toLowerCase().includes(q));
+    }, [book, filter]);
 
     return (
         <div className="tab-body">
@@ -388,7 +459,7 @@ function LoreTab({ characterId }: { characterId: string }) {
                         <div className="search small"><Icon name="search" size={13} /><input placeholder="筛选条目" value={filter} onChange={e => setFilter(e.target.value)} /></div>
                         <span className="grow" />
                         <IconButton icon="plus" label="新增条目" onClick={() => void addEntry().catch(reportError)} />
-                        {bookId && <IconButton icon="x" label="解绑这本世界书" onClick={() => void link(bookId, false).then(() => setBookId(null)).catch(reportError)} />}
+                        {bookId && <IconButton icon="x" label="解绑这本世界书" onClick={() => void link(bookId, false).catch(reportError)} />}
                     </div>
                     <div className="entries">
                         {entries.map(e => (
@@ -412,11 +483,43 @@ function LoreTab({ characterId }: { characterId: string }) {
 // ---------------------------------------------------------------------------------------------
 
 function HistoryTab({ chatId }: { chatId: string }) {
+    const rev = useAppState(s => {
+        const res = s.boot?.resources;
+        if (!res) return 0;
+        let max = s.chats[chatId]?.updatedAt ?? 0;
+        for (const list of Object.values(res)) {
+            for (const item of list) if (item.updatedAt > max) max = item.updatedAt;
+        }
+        return max;
+    });
     const [items, setItems] = useState<any[] | null>(null);
+    const [reverting, setReverting] = useState<string | null>(null);
     const load = () => void api.history().then(list => setItems(list.filter(c => c.ops.length > 0 || c.reason))).catch(reportError);
-    useEffect(load, []);
+    useEffect(() => {
+        let live = true;
+        void api.history()
+            .then(list => { if (live) setItems(list.filter(c => c.ops.length > 0 || c.reason)); })
+            .catch(reportError);
+        return () => { live = false; };
+    }, [rev]);
     const kindLabel: Record<string, string> = { character: '角色卡', lorebook: '世界书', preset: '预设', persona: '用户角色', chat: '对话' };
     const authorLabel: Record<string, string> = { user: '你', ai: 'AI', script: '脚本', system: '系统' };
+    const revert = async (c: any) => {
+        if (reverting) return;
+        setReverting(c.id);
+        try {
+            await api.revert(c.id);
+            toast('已撤销', 'success');
+            load();
+            if (c.target.kind === 'chat') await openChat(chatId);
+            else await reloadContext(chatId).catch(() => {});
+            void refresh().catch(reportError);
+        } catch (error) {
+            reportError(error);
+        } finally {
+            setReverting(null);
+        }
+    };
     return (
         <div className="tab-body">
             <div className="tab-toolbar"><span className="muted">所有修改都会记录在这里，可以逐条撤销</span><span className="grow" /><IconButton icon="refresh" label="刷新" onClick={load} /></div>
@@ -430,12 +533,7 @@ function HistoryTab({ chatId }: { chatId: string }) {
                         </div>
                         {c.ops.length > 0 && <div className="muted small">{(c.ops as Op[]).slice(0, 3).map(describeOp).join('；')}{c.ops.length > 3 ? ` 等 ${c.ops.length} 项` : ''}</div>}
                         {c.inverse?.length > 0 && c.status === 'applied' && (
-                            <Button variant="ghost" icon="undo" onClick={() => void api.revert(c.id).then(async () => {
-                                toast('已撤销', 'success');
-                                load();
-                                if (c.target.kind === 'chat') await openChat(chatId);
-                                void refresh();
-                            }).catch(reportError)}>撤销</Button>
+                            <Button variant="ghost" icon="undo" disabled={reverting !== null} onClick={() => void revert(c)}>{reverting === c.id ? '撤销中…' : '撤销'}</Button>
                         )}
                     </li>
                 ))}
@@ -490,10 +588,12 @@ function useInspectorWidth() {
             handle.classList.remove('dragging');
             handle.removeEventListener('pointermove', move);
             handle.removeEventListener('pointerup', up);
+            handle.removeEventListener('pointercancel', up);
             savePref('inspectorWidth', latest);
         };
         handle.addEventListener('pointermove', move);
         handle.addEventListener('pointerup', up);
+        handle.addEventListener('pointercancel', up);
     };
     const reset = () => {
         setWidth(DEFAULT_WIDTH);
@@ -511,9 +611,15 @@ export function Inspector() {
     const { startDrag, reset } = useInspectorWidth();
     const tabletop = useAppState(s => s.boot?.plugins.some(p => p.id === 'tabletop' && p.enabled && !p.error) ?? false);
     const cardPage = useAppState(s => Boolean(s.activeChatId && s.cardPage === s.activeChatId));
+    const presetUpdatedAt = useAppState(s => s.boot?.resources.preset.find(p => p.id === context?.preset.id)?.updatedAt);
     useEffect(() => {
-        if (context?.preset.id) void api.get<Preset>('preset', context.preset.id).then(setPreset).catch(() => setPreset(null));
-    }, [context?.preset.id]);
+        if (!context?.preset.id) { setPreset(null); return; }
+        let live = true;
+        void api.get<Preset>('preset', context.preset.id)
+            .then(p => { if (live) setPreset(p); })
+            .catch(() => { if (live) setPreset(null); });
+        return () => { live = false; };
+    }, [context?.preset.id, presetUpdatedAt]);
     if (!tab || !chatId || !chat) return null;
     return (
         <aside className="inspector">
@@ -527,9 +633,9 @@ export function Inspector() {
                 <IconButton icon="x" label="关闭面板（Ctrl+I）" onClick={() => setState({ inspector: null })} />
             </header>
             {tab === 'card' && (cardPage ? <CardTab chatId={chatId} /> : <div className="empty-tab muted small">这张角色卡没有自己的界面。</div>)}
-            {tab === 'prompt' && <PromptTab chatId={chatId} preset={preset} />}
+            {tab === 'prompt' && <PromptTab key={chatId} chatId={chatId} preset={preset} />}
             {tab === 'state' && <StateTab chat={chat} />}
-            {tab === 'tabletop' && <TabletopTab chat={chat} userName={context?.userName ?? ''} presetId={context?.preset.id} />}
+            {tab === 'tabletop' && <TabletopTab key={chatId} chat={chat} userName={context?.userName ?? ''} presetId={context?.preset.id} />}
             {tab === 'character' && <CharacterTab key={chat.characterId} characterId={chat.characterId} />}
             {tab === 'lore' && <LoreTab key={chat.characterId} characterId={chat.characterId} />}
             {tab === 'history' && <HistoryTab chatId={chatId} />}

@@ -2,13 +2,27 @@ import { useEffect, useState } from 'react';
 
 import type { Connection, LoreSettings, Persona } from '../../core/types.ts';
 import { api, RELEASES_URL, type AppUpdateStatus, type PluginView } from '../api.ts';
-import { change, confirmAction, refresh, reportError, setState, toast, useAppState } from '../state.ts';
+import { change, confirmAction, getState, refresh, reloadContext, reportError, setState, toast, useAppState } from '../state.ts';
 import { Button, Field, LongText, Modal, Segmented, Toggle, timeAgo } from './common.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
 import { PresetManager } from './PresetManager.tsx';
 import { ReadingControls } from './Reading.tsx';
 
 type Section = 'connection' | 'preset' | 'persona' | 'lore' | 'plugins' | 'appearance';
+
+function hashStr(s: string): string {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+}
+
+function reloadActiveContext() {
+    const chatId = getState().activeChatId;
+    if (chatId) void reloadContext(chatId).catch(() => {});
+}
 
 function ConnectionSection() {
     const settings = useAppState(s => s.boot?.settings);
@@ -39,11 +53,16 @@ function ConnectionSection() {
             setBusy('');
         }
     };
-    const loadModels = async () => (await api.listModels({ connectionId: current?.id, baseUrl: form.baseUrl ?? '', key: key || undefined })).models;
-    // Picking a model takes effect at once; a new connection keeps it until it is saved.
+    const sameEndpoint = Boolean(current && current.baseUrl === (form.baseUrl ?? '') && !key);
+    const loadModels = async () => {
+        const res = await api.listModels({ connectionId: current?.id, baseUrl: (form.baseUrl ?? '').trim(), key: key || undefined });
+        if (sameEndpoint) void refresh().catch(() => {});
+        return res.models;
+    };
+    // Picking a model takes effect at once only when the endpoint matches the saved connection.
     const pickModel = async (model: string) => {
         setForm(f => ({ ...f, model }));
-        if (!current) return;
+        if (!current || !sameEndpoint) return;
         try {
             await api.saveConnection({ id: current.id, model });
             await refresh();
@@ -52,7 +71,24 @@ function ConnectionSection() {
             reportError(error);
         }
     };
-    const sameEndpoint = current && current.baseUrl === (form.baseUrl ?? '') && !key;
+    const removeConnection = async () => {
+        if (!current) return;
+        const ok = await confirmAction({
+            title: `删除连接「${current.name || current.baseUrl}」？`,
+            body: '删除后无法恢复，需要重新填写接口地址和密钥。',
+            confirm: '删除',
+            danger: true,
+        });
+        if (!ok) return;
+        try {
+            await api.deleteConnection(current.id);
+            await refresh();
+            setSelected(null);
+            toast('连接已删除', 'success');
+        } catch (error) {
+            reportError(error);
+        }
+    };
     const test = async () => {
         const id = await save();
         if (!id) return;
@@ -88,11 +124,12 @@ function ConnectionSection() {
             </Field>
             <Field label="模型">
                 {/* A different address or key means a different list. */}
-                <ModelPicker key={`${selected ?? 'new'}|${form.baseUrl ?? ''}|${key.length}`} value={form.model ?? ''} onPick={m => void pickModel(m)} load={loadModels}
+                <ModelPicker key={`${selected ?? 'new'}|${form.baseUrl ?? ''}|${key ? hashStr(key) : ''}`} value={form.model ?? ''} onPick={m => void pickModel(m)} load={loadModels}
+                    canLoad={Boolean((form.baseUrl ?? '').trim())}
                     cached={sameEndpoint ? current?.models : undefined} cachedAt={sameEndpoint ? current?.modelsAt : undefined} />
             </Field>
             <div className="row-end">
-                {current && <Button variant="danger" onClick={() => void api.deleteConnection(current.id).then(refresh).then(() => setSelected(null)).catch(reportError)}>删除</Button>}
+                {current && <Button variant="danger" disabled={busy !== ''} onClick={() => void removeConnection()}>删除</Button>}
                 <span className="grow" />
                 <Button variant="ghost" onClick={() => void test()} disabled={busy !== ''}>{busy === 'test' ? '测试中…' : '测试连接'}</Button>
                 {current && current.id !== settings?.connectionId && <Button onClick={() => void save(true)}>设为当前</Button>}
@@ -109,28 +146,71 @@ function PersonaSection() {
     const [selected, setSelected] = useState<string | null>(settings?.personaId ?? null);
     const [persona, setPersona] = useState<Persona | null>(null);
     const [saved, setSaved] = useState<Persona | null>(null);
+    const [saving, setSaving] = useState(false);
     useEffect(() => {
-        if (selected) void api.get<Persona>('persona', selected).then(p => { setPersona(p); setSaved(p); }).catch(reportError);
-        else { setPersona(null); setSaved(null); }
+        if (!selected) { setPersona(null); setSaved(null); return; }
+        let live = true;
+        void api.get<Persona>('persona', selected)
+            .then(p => { if (live) { setPersona(p); setSaved(p); } })
+            .catch(reportError);
+        return () => { live = false; };
     }, [selected]);
     const [userName, setUserName] = useState(settings?.userName ?? 'User');
+    useEffect(() => {
+        setUserName(settings?.userName ?? 'User');
+    }, [settings?.userName]);
 
+    const selectPersona = (id: string | null) => {
+        setSelected(id);
+        void api.saveSettings({ personaId: id }).then(async () => {
+            await refresh();
+            reloadActiveContext();
+        }).catch(reportError);
+    };
     const create = async () => {
         const p = await api.create<Persona>('persona', { name: settings?.userName || '我' });
         await api.saveSettings({ personaId: p.id });
         await refresh();
+        reloadActiveContext();
         setSelected(p.id);
     };
     const savePersona = async () => {
+        if (!persona || saving) return;
+        setSaving(true);
+        try {
+            const next = await change<Persona>('persona', persona.id, [
+                { op: 'set', path: ['name'], value: persona.name },
+                { op: 'set', path: ['description'], value: persona.description },
+                { op: 'set', path: ['position'], value: persona.position },
+            ], '编辑用户角色');
+            setPersona(next);
+            setSaved(next);
+            await refresh();
+            reloadActiveContext();
+            toast('已保存', 'success');
+        } finally {
+            setSaving(false);
+        }
+    };
+    const removePersona = async () => {
         if (!persona) return;
-        await change<Persona>('persona', persona.id, [
-            { op: 'set', path: ['name'], value: persona.name },
-            { op: 'set', path: ['description'], value: persona.description },
-            { op: 'set', path: ['position'], value: persona.position },
-        ], '编辑用户角色');
-        setSaved(persona);
-        await refresh();
-        toast('已保存', 'success');
+        const ok = await confirmAction({
+            title: `删除用户角色「${persona.name}」？`,
+            body: '删除后无法恢复，当前对话会切回「仅名字」。',
+            confirm: '删除',
+            danger: true,
+        });
+        if (!ok) return;
+        try {
+            await api.remove('persona', persona.id);
+            await api.saveSettings({ personaId: null });
+            await refresh();
+            reloadActiveContext();
+            setSelected(null);
+            toast('已删除', 'success');
+        } catch (error) {
+            reportError(error);
+        }
     };
     const changed = persona
         ? (['name', 'description', 'position'] as const).some(k => persona[k] !== saved?.[k])
@@ -140,9 +220,9 @@ function PersonaSection() {
         <div className="settings-section" data-unsaved={changed ? '' : undefined}>
             <p className="muted small">用户角色就是「你」在故事里的身份，对应酒馆的 Persona，会以 {'{{user}}'} 出现在提示词里。</p>
             <div className="chip-row">
-                <button className={`chip${!selected ? ' active' : ''}`} onClick={() => { setSelected(null); void api.saveSettings({ personaId: null }).then(refresh); }}>仅名字</button>
+                <button className={`chip${!selected ? ' active' : ''}`} onClick={() => selectPersona(null)}>仅名字</button>
                 {personas.map(p => (
-                    <button key={p.id} className={`chip${p.id === selected ? ' active' : ''}`} onClick={() => { setSelected(p.id); void api.saveSettings({ personaId: p.id }).then(refresh); }}>{p.name}</button>
+                    <button key={p.id} className={`chip${p.id === selected ? ' active' : ''}`} onClick={() => selectPersona(p.id)}>{p.name}</button>
                 ))}
                 <button className="chip" onClick={() => void create().catch(reportError)}>＋ 新建</button>
             </div>
@@ -150,7 +230,7 @@ function PersonaSection() {
                 <Field label="你的名字">
                     <div className="inline-fields">
                         <input className="grow" value={userName} onChange={e => setUserName(e.target.value)} />
-                        <Button onClick={() => void api.saveSettings({ userName }).then(refresh).then(() => toast('已保存', 'success')).catch(reportError)}>保存</Button>
+                        <Button disabled={!changed} onClick={() => void api.saveSettings({ userName }).then(async () => { await refresh(); reloadActiveContext(); toast('已保存', 'success'); }).catch(reportError)}>保存</Button>
                     </div>
                 </Field>
             )}
@@ -168,9 +248,9 @@ function PersonaSection() {
                         </select>
                     </Field>
                     <div className="row-end">
-                        <Button variant="danger" onClick={() => void api.remove('persona', persona.id).then(() => api.saveSettings({ personaId: null })).then(refresh).then(() => setSelected(null)).catch(reportError)}>删除</Button>
+                        <Button variant="danger" disabled={saving} onClick={() => void removePersona()}>删除</Button>
                         <span className="grow" />
-                        <Button variant="primary" onClick={() => void savePersona().catch(reportError)}>保存</Button>
+                        <Button variant="primary" disabled={!changed || saving} onClick={() => void savePersona().catch(reportError)}>{saving ? '保存中…' : '保存'}</Button>
                     </div>
                 </>
             )}
@@ -184,14 +264,19 @@ function LoreSection() {
     if (!settings) return null;
     const lore = settings.lore;
     const save = (patch: Partial<LoreSettings>) => void api.saveSettings({ lore: { ...lore, ...patch } }).then(refresh).catch(reportError);
+    const saveNum = (key: 'scanDepth' | 'budgetPercent' | 'budgetCap' | 'minActivations', raw: string) => {
+        if (!raw.trim()) return;
+        const n = Number(raw);
+        if (Number.isFinite(n) && n !== lore[key]) save({ [key]: n });
+    };
     return (
         <div className="settings-section">
             <p className="muted small">与酒馆的世界书全局设置对应。</p>
             <div className="grid-fields">
-                <label>扫描深度<input type="number" min={0} defaultValue={lore.scanDepth} onBlur={e => save({ scanDepth: Number(e.target.value) })} /></label>
-                <label>预算（上下文 %）<input type="number" min={1} max={100} defaultValue={lore.budgetPercent} onBlur={e => save({ budgetPercent: Number(e.target.value) })} /></label>
-                <label>预算上限（0 = 不限）<input type="number" min={0} defaultValue={lore.budgetCap} onBlur={e => save({ budgetCap: Number(e.target.value) })} /></label>
-                <label>最少激活条数<input type="number" min={0} defaultValue={lore.minActivations} onBlur={e => save({ minActivations: Number(e.target.value) })} /></label>
+                <label>扫描深度<input type="number" min={0} key={`sd${lore.scanDepth}`} defaultValue={lore.scanDepth} onBlur={e => saveNum('scanDepth', e.target.value)} /></label>
+                <label>预算（上下文 %）<input type="number" min={1} max={100} key={`bp${lore.budgetPercent}`} defaultValue={lore.budgetPercent} onBlur={e => saveNum('budgetPercent', e.target.value)} /></label>
+                <label>预算上限（0 = 不限）<input type="number" min={0} key={`bc${lore.budgetCap}`} defaultValue={lore.budgetCap} onBlur={e => saveNum('budgetCap', e.target.value)} /></label>
+                <label>最少激活条数<input type="number" min={0} key={`ma${lore.minActivations}`} defaultValue={lore.minActivations} onBlur={e => saveNum('minActivations', e.target.value)} /></label>
             </div>
             {([
                 ['recursive', '递归扫描（条目内容可以触发其他条目）'],
@@ -202,7 +287,8 @@ function LoreSection() {
             ] as [keyof LoreSettings, string][]).map(([k, label]) => (
                 <label key={k} className="check-row"><Toggle checked={Boolean(lore[k])} onChange={v => save({ [k]: v })} /><span>{label}</span></label>
             ))}
-            <Field label="全局世界书" hint={<span>对所有角色生效</span>}>
+            <div className="field">
+                <span className="field-label">全局世界书<span className="field-hint">对所有角色生效</span></span>
                 <div className="chip-row">
                     {books.map(b => {
                         const on = lore.globalLorebookIds.includes(b.id);
@@ -210,7 +296,7 @@ function LoreSection() {
                     })}
                     {!books.length && <span className="muted small">还没有导入世界书</span>}
                 </div>
-            </Field>
+            </div>
         </div>
     );
 }
@@ -245,6 +331,7 @@ function PluginsSection() {
         try {
             await action();
             await refresh();
+            reloadActiveContext();
             if (done) toast(done, 'success');
         } catch (error) {
             reportError(error);
@@ -252,6 +339,15 @@ function PluginsSection() {
             setBusy('');
         }
     };
+    const updateOne = (p: PluginView) => run(`up:${p.id}`, async () => {
+        const list = await api.updatePlugin(p.id);
+        const after = list.find(x => x.id === p.id);
+        if (!after) return;
+        if (after.update?.error) toast(`「${p.name}」检查更新失败：${after.update.error}`, 'error');
+        else if (after.version !== p.version) toast(`「${p.name}」已更新到 ${after.version}`, 'success');
+        else if (after.update?.latest && after.update.latest !== after.version) toast(`「${p.name}」有新版本 ${after.update.latest}`, 'info');
+        else toast(`「${p.name}」已是最新`, 'info');
+    });
     const install = async () => {
         const ok = await confirmAction({
             title: '安装这个插件？',
@@ -282,7 +378,7 @@ function PluginsSection() {
                                 <span className="tag subtle">{p.version}</span>
                                 <span className="tag subtle">{p.source === 'builtin' ? '内置' : '已下载'}</span>
                                 <span className="grow" />
-                                <Toggle checked={p.enabled} label={`启用${p.name}`} onChange={v => void run(`on:${p.id}`, () => api.setPlugin(p.id, { enabled: v }), v ? `已开启「${p.name}」` : `已关闭「${p.name}」`)} />
+                                <Toggle checked={p.enabled} disabled={busy !== ''} label={`启用${p.name}`} onChange={v => void run(`on:${p.id}`, () => api.setPlugin(p.id, { enabled: v }), v ? `已开启「${p.name}」` : `已关闭「${p.name}」`)} />
                             </div>
                             {p.description && <p className="plugin-desc">{p.description}</p>}
                             {p.error && <div className="msg-error">加载失败：{p.error}</div>}
@@ -294,12 +390,12 @@ function PluginsSection() {
                             <div className="plugin-actions">
                                 {p.repository && (
                                     <label className="check-row small">
-                                        <Toggle checked={p.autoUpdate} label="自动更新" onChange={v => void run(`au:${p.id}`, () => api.setPlugin(p.id, { autoUpdate: v }))} />
+                                        <Toggle checked={p.autoUpdate} disabled={busy !== ''} label="自动更新" onChange={v => void run(`au:${p.id}`, () => api.setPlugin(p.id, { autoUpdate: v }))} />
                                         <span>自动更新</span>
                                     </label>
                                 )}
                                 <span className="grow" />
-                                {p.repository && <Button variant="ghost" disabled={busy !== ''} onClick={() => void run(`up:${p.id}`, () => api.updatePlugin(p.id))}>{busy === `up:${p.id}` ? '检查中…' : '检查更新'}</Button>}
+                                {p.repository && <Button variant="ghost" disabled={busy !== ''} onClick={() => void updateOne(p)}>{busy === `up:${p.id}` ? '检查中…' : '检查更新'}</Button>}
                                 {p.source === 'installed' && <Button variant="danger" disabled={busy !== ''} onClick={() => void remove(p)}>删除</Button>}
                             </div>
                         </div>
@@ -309,7 +405,7 @@ function PluginsSection() {
             </div>
             <Field label="安装插件" hint={<span>填写插件所在的 GitHub 文件夹链接</span>}>
                 <div className="inline-fields">
-                    <input className="grow" value={link} placeholder="https://github.com/作者/仓库/tree/main/插件文件夹" spellCheck={false} onChange={e => setLink(e.target.value)} />
+                    <input className="grow" data-unsaved={link.trim() ? '' : undefined} value={link} placeholder="https://github.com/作者/仓库/tree/main/插件文件夹" spellCheck={false} onChange={e => setLink(e.target.value)} />
                     <Button variant="primary" disabled={!link.trim() || busy !== ''} onClick={() => void install()}>{busy === 'install' ? '安装中…' : '安装'}</Button>
                 </div>
             </Field>
@@ -361,13 +457,14 @@ function VersionField() {
     const info = useAppState(s => s.version);
     const update = info?.update;
     const [plugins, setPlugins] = useState<{ checking: boolean; text: string }>({ checking: false, text: '' });
-    const busy = update?.state === 'checking' || update?.state === 'downloading' || plugins.checking;
-    // While checking or downloading, follow the progress more closely than the app's minute timer.
+    const appBusy = Boolean(info?.desktop && (update?.state === 'checking' || update?.state === 'downloading'));
+    const busy = appBusy || plugins.checking;
+    // While checking or downloading in the desktop app, follow progress more closely than the minute timer.
     useEffect(() => {
-        if (!busy) return;
+        if (!appBusy) return;
         const timer = setInterval(() => void api.version().then(v => setState({ version: v })).catch(() => {}), 1000);
         return () => clearInterval(timer);
-    }, [busy]);
+    }, [appBusy]);
     // Hearth and its plugins update separately; one button checks both.
     const check = () => {
         const since = Date.now();
@@ -377,6 +474,7 @@ function VersionField() {
             .then(async list => {
                 setPlugins({ checking: false, text: pluginCheckText(list, since) });
                 await refresh();
+                reloadActiveContext();
             })
             .catch(error => {
                 setPlugins({ checking: false, text: '' });
@@ -385,7 +483,8 @@ function VersionField() {
     };
     const status = [appUpdateText(update), plugins.text].filter(Boolean).join(' · ');
     return (
-        <Field label="版本">
+        <div className="field">
+            <span className="field-label">版本</span>
             <div className="version-row">
                 <span className="muted small">Hearth {info?.version || '未知'}{status && ` · ${status}`}</span>
                 {info?.desktop && (update?.state === 'ready' || update?.state === 'installing')
@@ -393,7 +492,7 @@ function VersionField() {
                     : <Button variant="ghost" disabled={busy} onClick={check}>{update?.state === 'downloading' ? '下载中…' : busy ? '检查中…' : '检查更新'}</Button>}
                 <a className="small" href={RELEASES_URL} target="_blank" rel="noreferrer">更新记录</a>
             </div>
-        </Field>
+        </div>
     );
 }
 
