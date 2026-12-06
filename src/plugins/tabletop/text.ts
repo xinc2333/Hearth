@@ -51,7 +51,7 @@ export function stateText(state: TabletopState, userName: string, scene?: Readon
     }
     const away = names.filter(name => !on(name));
     if (away.length) {
-        lines.push('', '【其他已登记的角色】（这一幕不在场，只列名字和对主角的态度）');
+        lines.push('', '【其他已登记的角色】（这一幕不在场，只列名字和对主角的态度，不要把他们当成此刻在场的人）');
         lines.push(away.map(name => {
             const r = state.relations.find(x => x.from === name);
             return r ? `${name}（${describe(r)}）` : name;

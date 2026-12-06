@@ -29,7 +29,7 @@ export type SettleResult = SettleLine;
 // ---------------------------------------------------------------------------------------------
 
 export function settleTool() {
-    const axis = (label: string) => ({ type: 'number', description: `${label}的变化：日常 0～2，留下印象 3～8，明显的好意或冒犯 8～15，重大事件 15～30，可正可负；没变写 0` });
+    const axis = (label: string) => ({ type: 'number', description: `${label}的变化，可正可负，没变写 0` });
     return {
         type: 'function',
         function: {
@@ -39,10 +39,10 @@ export function settleTool() {
                 type: 'object',
                 properties: {
                     think: { type: 'string', description: '简短回顾：这段回复里发生了哪些事，分别影响了谁' },
-                    present: { type: 'array', items: { type: 'string' }, description: '这段回复里在场的角色，不含主角' },
+                    present: { type: 'array', items: { type: 'string' }, description: '这一幕真正在场的角色，不含主角，也不要填只在对话或回忆里提到的名字' },
                     attitudes: {
                         type: 'array',
-                        description: '在场的每个角色各写一项：这段回复里的事让他对主角的态度怎样变了。没有变化也写一项，各条线写 0，reason 写「没有变化」。只写角色对主角的态度；主角自己的感情由玩家决定，不写',
+                        description: '在场的每个角色各写一项：这段回复里的事让他对主角的态度怎样变了。幅度参照：日常 0～2，留下印象 3～8，明显的好意或冒犯 8～15，重大事件 15～30，可正可负。没有变化也写一项，各条线写 0，reason 写「没有变化」。只写角色对主角的态度；主角自己的感情由玩家决定，不写',
                         items: {
                             type: 'object',
                             properties: {

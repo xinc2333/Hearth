@@ -62,7 +62,7 @@ async function requestUpdate(api: PluginApi, list: Lorebook[], stat: Record<stri
     const ctx = api.macros.context({ user: userName, char: charName });
     const system = [
         '你负责维护一个角色扮演游戏的变量。根据【最新回复】里发生的剧情，按照下面的规则判断哪些变量需要变化，',
-        '并且只输出一个 <UpdateVariable> 块（严格遵守输出格式），不要输出任何其他内容。没有变量需要变化时，输出空的 JSONPatch 数组 []。',
+        '并且只输出一个 <UpdateVariable> 块（严格遵守输出格式），不要输出任何其他内容。没有变量需要变化时，输出 <UpdateVariable>[]</UpdateVariable>。',
         '',
         api.macros.evaluate(rules.join('\n\n'), ctx),
     ].join('\n');
