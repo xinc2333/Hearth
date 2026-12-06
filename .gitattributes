@@ -1,7 +1,14 @@
 * text=auto eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
+*.svg text eol=lf
 *.png binary
 *.jpg binary
 *.webp binary
+*.ico binary
+*.bmp binary
+*.exe binary
+*.blockmap binary
 *.min.js -diff linguist-vendored
+src/plugins/*/vendor/*.json -diff linguist-vendored
+src/web/public/vendor/** -diff linguist-vendored

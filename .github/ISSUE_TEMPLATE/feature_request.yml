@@ -1,0 +1,24 @@
+name: 功能建议
+description: 提出新功能或体验改进想法
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 遇到的场景或问题
+      description: 说明你在什么使用场景下需要这个功能。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的行为
+      description: 简述你希望 Hearth 怎么做。
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: 补充说明
+      description: 截图、对照行为或其他参考（可选）。

@@ -62,7 +62,9 @@ docs/         使用说明和设计文档
 | `docs` | 只改文档 |
 | `refactor` | 不改变行为的代码调整 |
 | `test` | 测试 |
-| `chore` | 构建、依赖、发布等 |
+| `build` | 构建系统或依赖调整 |
+| `ci` | 持续集成配置 |
+| `chore` | 杂项与发布等 |
 
 范围示例：`core`、`server`、`web`、`desktop`、`settings`、`plugins`、`tabletop`、`tavern-helper`、`prompt-template`。
 
@@ -98,7 +100,7 @@ docs/         使用说明和设计文档
 1. 确认 `npm test` 和 `npm run typecheck` 通过。
 2. 更新版本号：
    - `CHANGELOG.md`：把「未发布」下的内容移到 `## [X.Y.Z] - 日期` 下，并更新底部的对比链接。
-   - `package.json` 的 `version`。
+   - `package.json` 和 `package-lock.json` 的 `version`。
    - `README.md` 的版本徽章。
 3. 提交 `chore(release): vX.Y.Z`，打附注标签 `git tag -a vX.Y.Z -m "vX.Y.Z"`，然后推送提交和标签。
 4. 运行 `npm run dist`。`release/` 里会生成三个文件：

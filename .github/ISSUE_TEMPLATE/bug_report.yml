@@ -1,0 +1,45 @@
+name: 问题反馈
+description: 报告程序报错、界面异常或兼容问题
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Hearth 版本
+      placeholder: 例如 0.9.0（在「设置 → 阅读与外观」底部查看）
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 运行方式
+      options:
+        - Windows 安装版
+        - 源码命令行版（Start.bat）
+        - 源码桌面版（npm run desktop）
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简述发生了什么，以及你原本期望的结果。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开……
+        2. 点击……
+        3. 出现报错……
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 运行记录或报错信息
+      description: 安装版日志在 `%APPDATA%\Hearth\logs\hearth.log`。提交前请移除 API 密钥和私密内容。
+      render: text

@@ -73,5 +73,5 @@ Hearth 会自动检查新版本，并在后台下载，通常只下载有变化�
 Hearth 以 [GNU AGPL-3.0](LICENSE) 或更新版本发布。
 
 - 提示词组装、世界书、宏和正则的行为参照 [SillyTavern](https://github.com/SillyTavern/SillyTavern)（AGPL-3.0）实现。
-- 兼容以下社区项目的格式和约定：[MagVarUpdate](https://github.com/MagicalAstrogy/MagVarUpdate)、[ST-Prompt-Template](https://github.com/zonde306/ST-Prompt-Template)、[JS-Slash-Runner（酒馆助手）](https://github.com/N0VI028/JS-Slash-Runner)，以及 SPreset / Meowssiah 预设。
+- 兼容以下社区项目的格式和约定：[MagVarUpdate](https://github.com/MagicalAstrogy/MagVarUpdate)、[ST-Prompt-Template](https://github.com/zonde306/ST-Prompt-Template)、[JS-Slash-Runner（酒馆助手）](https://github.com/N0VI028/JS-Slash-Runner)，以及 SPreset 类预设。
 - 使用的开源库包括 Electron、React、marked、DOMPurify、yaml、quickjs-emscripten、jQuery、lodash、Vue、vue-router、pinia、klona 和 zod，各自遵循其许可证。

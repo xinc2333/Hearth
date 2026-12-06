@@ -3,7 +3,7 @@
   "productName": "Hearth",
   "version": "0.9.0",
   "private": true,
-  "description": "轻量的角色扮演对话工具，兼容 SillyTavern 角色卡、世界书与预设",
+  "description": "轻量的桌面角色扮演对话工具，兼容 SillyTavern（酒馆）的角色卡、世界书和预设。",
   "license": "AGPL-3.0-or-later",
   "author": "xinc2333",
   "repository": {
