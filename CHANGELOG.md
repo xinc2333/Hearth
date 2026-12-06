@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+## [0.10.0] - 2026-12-06
+
 这一版移除了世界玩法。之前建的世界对话和「澜江市」角色卡仍然保留，可以当作普通对话继续，不需要的话可以删掉。
 
 ### 变更
@@ -241,7 +243,8 @@
 - 支持 EJS 提示词模板，以及 SPreset 类预设。
 - 连接 OpenAI 兼容接口，流式显示回复和思考过程，支持停止、重新生成、继续写和切换版本。
 
-[未发布]: https://github.com/xinc2333/Hearth/compare/v0.9.0...HEAD
+[未发布]: https://github.com/xinc2333/Hearth/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/xinc2333/Hearth/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/xinc2333/Hearth/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/xinc2333/Hearth/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/xinc2333/Hearth/compare/v0.7.0...v0.7.1
